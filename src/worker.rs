@@ -22,7 +22,7 @@ pub enum Command {
     Disconnect,
     Enroll {
         config: Config,
-        setup_token: String,
+        enrollment_token: String,
     },
     Pair {
         config: Config,
@@ -90,7 +90,7 @@ async fn send(socket: &mut Socket, value: Value) -> Result<()> {
 async fn connect(config: &Config, path: &str) -> Result<Socket> {
     ensure!(
         !config.device_token.is_empty(),
-        "Register this relay with a server setup token first"
+        "Enroll this presenter with a token from the server admin page first"
     );
     let mut request = config.ws_url(path)?.into_client_request()?;
     request.headers_mut().insert(
@@ -141,11 +141,11 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Command>, events: stdmpsc::Sender<E
                     Command::Sync(c)=>{config=c;if let Err(e)=config.save(){emit(&events,Event::Log(e.to_string()));}
                         if let Some(ws)=socket.as_mut(){if let Err(e)=send(ws,hello(&config)).await{emit(&events,Event::Log(e.to_string()));}}
                     }
-                    Command::Enroll{config:c,setup_token}=>{
+                    Command::Enroll{config:c,enrollment_token}=>{
                         let result:Result<Config>=async {
                             ensure!(url::Url::parse(&c.server)?.scheme()=="https","Use an https:// server URL");
                             let response=c.http()?.post(format!("{}/api/devices",c.server.trim_end_matches('/')))
-                                .json(&json!({"name":c.device_name,"password":setup_token})).send().await?;
+                                .json(&json!({"enrollment_token":enrollment_token})).send().await?;
                             let status=response.status();let value:Value=response.json().await?;
                             ensure!(status.is_success(),"{}",value.get("error").and_then(Value::as_str).unwrap_or("Enrollment failed"));
                             let mut c=c;c.device_id=value["device_id"].as_str().context("Missing device ID")?.into();

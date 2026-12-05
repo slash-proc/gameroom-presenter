@@ -131,17 +131,24 @@ fn main() -> Result<()> {
         "data/control/bootstrap.env",
     ))
     .context("Start the updated server first")?;
-    let setup_token = bootstrap
+    let admin_token = bootstrap
         .lines()
         .find_map(|line| line.strip_prefix("ADMIN_TOKEN="))
-        .context("No server enrollment token")?
+        .context("No admin token for this operator-only integration check")?
         .to_string();
+    let enrollment_token = tokio::runtime::Runtime::new()?.block_on(async {
+        let response = config.http()?.post(format!("{}/api/admin/enrollments", config.server.trim_end_matches('/')))
+            .bearer_auth(admin_token).header("X-Gameroom-Admin", "1")
+            .json(&serde_json::json!({"name": config.device_name})).send().await?
+            .error_for_status()?.json::<serde_json::Value>().await?;
+        Ok::<String, anyhow::Error>(response["enrollment_token"].as_str().context("No generated enrollment token")?.to_string())
+    })?;
     let deadline = Instant::now() + Duration::from_secs(150);
     let (commands, events) = worker::spawn();
     let session = Session(commands.clone());
     commands.send(Command::Enroll {
         config: config.clone(),
-        setup_token,
+        enrollment_token,
     })?;
     loop {
         let event = next(&events, deadline)?;

@@ -113,7 +113,7 @@ struct Gameroom {
     watch_url: String,
     link_code: String,
     pin: String,
-    setup_token: String,
+    enrollment_token: String,
     preset_name: String,
     selected_preset: String,
     app_id: String,
@@ -142,7 +142,7 @@ impl Gameroom {
             watch_url: String::new(),
             link_code: String::new(),
             pin: "1234".into(),
-            setup_token: String::new(),
+            enrollment_token: String::new(),
             preset_name: String::new(),
             selected_preset: "Custom settings".into(),
             app_id,
@@ -753,25 +753,25 @@ impl Gameroom {
                         &mut self.config.certificate,
                         "Path to server CA certificate (.pem)",
                     );
-                    label(ui, "Relay enrollment password or setup token");
+                    label(ui, "Enrollment token");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.setup_token)
+                        egui::TextEdit::singleline(&mut self.enrollment_token)
                             .password(true)
-                            .hint_text("Provided by the server owner")
+                            .hint_text("Generated on the server admin page")
                             .desired_width(f32::INFINITY),
                     );
                     if ui
                         .add_enabled(
-                            !self.setup_token.trim().is_empty(),
+                            !self.enrollment_token.trim().is_empty(),
                             egui::Button::new("Enroll this device"),
                         )
                         .clicked()
                     {
                         self.send(Command::Enroll {
                             config: self.config.clone(),
-                            setup_token: self.setup_token.clone(),
+                            enrollment_token: self.enrollment_token.clone(),
                         });
-                        self.setup_token.clear();
+                        self.enrollment_token.clear();
                     }
                     if !self.config.device_id.is_empty() {
                         ui.label(

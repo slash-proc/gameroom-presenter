@@ -107,10 +107,11 @@ Sunshine host and a separately running server. It takes explicit runtime paths:
 | `SMOKE_HOST` | `10.2.3.4` | Paired Sunshine host |
 | `GAMEROOM_SMOKE_OUTPUT` | `build/browser` | Shared browser-test output |
 | `GAMEROOM_SMOKE_PAIRING` | `data/pairing` | Existing pairing identity |
-| `GAMEROOM_SMOKE_BOOTSTRAP` | `data/control/bootstrap.env` | Server setup-token file |
+| `GAMEROOM_SMOKE_BOOTSTRAP` | `data/control/bootstrap.env` | Operator admin-token file for issuing an invitation |
 | `GAMEROOM_SMOKE_CA` | `data/tls/localhost.crt` | Trusted server certificate |
 
 Set `GAMEROOM_DATA` to a disposable directory under `build/` when running the
 example. It does not use the GUI's normal profile. Supply the pairing identity,
-setup token, and CA file through the paths above. The optional parent workspace
+admin token (for issuing an invitation in this operator-only check), and CA file
+through the paths above. The optional parent workspace
 integration harness supplies these mounts and coordinates the browser check.
