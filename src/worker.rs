@@ -32,6 +32,7 @@ pub enum Command {
         action: String,
         settings: Settings,
         save_settings: bool,
+        stream_password: String,
     },
     Sync(Config),
 }
@@ -79,7 +80,8 @@ fn emit(tx: &stdmpsc::Sender<Event>, event: Event) {
 }
 fn hello(config: &Config) -> Value {
     json!({"type":"hello","device_id":config.device_id,"name":config.device_name,
-    "settings":config.settings,"saved":config.save_settings,"presets":config.presets,"allow_discord":config.allow_discord})
+    "settings":config.settings,"saved":config.save_settings,"presets":config.presets,"allow_discord":config.allow_discord,
+    "stream_password":config.stream_password})
 }
 async fn send(socket: &mut Socket, value: Value) -> Result<()> {
     socket.send(Message::Text(value.to_string().into())).await?;
@@ -143,7 +145,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Command>, events: stdmpsc::Sender<E
                         let result:Result<Config>=async {
                             ensure!(url::Url::parse(&c.server)?.scheme()=="https","Use an https:// server URL");
                             let response=c.http()?.post(format!("{}/api/devices",c.server.trim_end_matches('/')))
-                                .bearer_auth(setup_token).json(&json!({"name":c.device_name})).send().await?;
+                                .json(&json!({"name":c.device_name,"password":setup_token})).send().await?;
                             let status=response.status();let value:Value=response.json().await?;
                             ensure!(status.is_success(),"{}",value.get("error").and_then(Value::as_str).unwrap_or("Enrollment failed"));
                             let mut c=c;c.device_id=value["device_id"].as_str().context("Missing device ID")?.into();
@@ -161,12 +163,15 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Command>, events: stdmpsc::Sender<E
                             match result {Ok(())=>{emit(&events,Event::Status("Sunshine paired".into()));emit(&events,Event::Log("Sunshine identity verified and saved".into()));},Err(e)=>{emit(&events,Event::Status("Pairing failed".into()));emit(&events,Event::Log(format!("Pairing: {e:#}")));}}
                         }));
                     }
-                    Command::Action{action,settings,save_settings}=>{
+                    Command::Action{action,settings,save_settings,stream_password}=>{
                         if let Err(e)=settings.validate(){emit(&events,Event::Log(e.to_string()));continue}
-                        config.settings=settings.clone();config.save_settings=save_settings;
+                        if matches!(action.as_str(), "start" | "settings") && !(1..=256).contains(&stream_password.len()) {
+                            emit(&events,Event::Log("Set a stream password of 1 to 256 UTF-8 bytes".into()));continue
+                        }
+                        config.settings=settings.clone();config.save_settings=save_settings;config.stream_password=stream_password.clone();
                         if let Err(e)=config.save(){emit(&events,Event::Log(e.to_string()));}
                         if let Some(ws)=socket.as_mut(){
-                            if let Err(e)=send(ws,json!({"type":"action","request_id":uuid::Uuid::new_v4().to_string(),"action":action,"settings":settings,"save_settings":save_settings})).await {emit(&events,Event::Log(e.to_string()));}
+                            if let Err(e)=send(ws,json!({"type":"action","request_id":uuid::Uuid::new_v4().to_string(),"action":action,"settings":settings,"save_settings":save_settings,"stream_password":stream_password})).await {emit(&events,Event::Log(e.to_string()));}
                         } else {emit(&events,Event::Log("Connect this relay before sending controls".into()));}
                     }
                 }

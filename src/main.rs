@@ -162,6 +162,10 @@ impl Gameroom {
 
     fn action(&mut self, action: &str) {
         if action == "start" || action == "settings" {
+            if !(1..=256).contains(&self.config.stream_password.len()) {
+                self.notice = "Set a stream password of 1 to 256 UTF-8 bytes".into();
+                return;
+            }
             if !self.app_id.trim().is_empty()
                 && self.app_id.parse::<u32>().ok().filter(|n| *n > 0).is_none()
             {
@@ -180,6 +184,7 @@ impl Gameroom {
             action: action.into(),
             settings: self.config.settings.clone(),
             save_settings: self.config.save_settings,
+            stream_password: self.config.stream_password.clone(),
         });
     }
 
@@ -522,6 +527,18 @@ impl Gameroom {
                     });
                 });
                 self.config.settings.bitrate = (mbps * 1000.0).round() as u32;
+                label(ui, "Stream password");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.config.stream_password)
+                            .password(true)
+                            .hint_text("Required for viewers outside Discord")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .lost_focus()
+                {
+                    self.sync();
+                }
                 if ui
                     .checkbox(
                         &mut self.config.save_settings,
@@ -736,11 +753,11 @@ impl Gameroom {
                         &mut self.config.certificate,
                         "Path to server CA certificate (.pem)",
                     );
-                    label(ui, "SERVER SETUP TOKEN");
+                    label(ui, "Relay enrollment password or setup token");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.setup_token)
                             .password(true)
-                            .hint_text("Admin token for initial enrollment")
+                            .hint_text("Provided by the server owner")
                             .desired_width(f32::INFINITY),
                     );
                     if ui

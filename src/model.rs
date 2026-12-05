@@ -63,6 +63,7 @@ pub struct Config {
     pub device_name: String,
     pub settings: Settings,
     pub save_settings: bool,
+    pub stream_password: String,
     pub allow_discord: bool,
     pub presets: Vec<Preset>,
 }
@@ -76,6 +77,7 @@ impl Default for Config {
             device_name: "My PC".into(),
             settings: Settings::default(),
             save_settings: false,
+            stream_password: String::new(),
             allow_discord: true,
             presets: vec![],
         }

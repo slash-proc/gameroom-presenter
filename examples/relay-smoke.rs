@@ -166,6 +166,7 @@ fn main() -> Result<()> {
         action: "start".into(),
         settings: config.settings.clone(),
         save_settings: true,
+        stream_password: "smoke-viewer-password".into(),
     })?;
     let mut room = String::new();
     let mut watch_url = String::new();
@@ -233,6 +234,7 @@ fn main() -> Result<()> {
                 action: "settings".into(),
                 settings: config.settings.clone(),
                 save_settings: true,
+                stream_password: "smoke-viewer-password".into(),
             })?;
             println!("Rust relay: applying 1080p60 AV1 / 30 Mbps");
         }
@@ -242,6 +244,7 @@ fn main() -> Result<()> {
                 action: "stop".into(),
                 settings: config.settings.clone(),
                 save_settings: true,
+                stream_password: "smoke-viewer-password".into(),
             })?;
         }
     }
