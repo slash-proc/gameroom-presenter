@@ -12,9 +12,6 @@ Dependencies and provenance:
   `Cargo.lock`. The Windows build uses OpenSSL 3.5.10; the Linux package bundles
   Debian Bookworm's supported OpenSSL 3 libraries. OpenSSL and Moonlight license
   files are included in release packages.
-- `legacy/` contains the original development sender and generated demo. Its
-  Python packages are pinned in `legacy/requirements.txt`; the packaged desktop
-  application has no Python or Docker runtime requirement.
 
 `dependencies.json` records upstream revisions. To refresh Moonlight explicitly:
 

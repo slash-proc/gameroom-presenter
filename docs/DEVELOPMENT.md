@@ -120,6 +120,3 @@ Set `GAMEROOM_DATA` to a disposable directory under `build/` when running the
 example. It does not use the GUI's normal profile. Supply the pairing identity,
 setup token, and CA file through the paths above. The optional parent workspace
 integration harness supplies these mounts and coordinates the browser check.
-
-The `legacy` Compose profile retains the original Python development sender
-for the local demo and regression checks. It is not used by the native presenter.

@@ -31,6 +31,9 @@ both native platforms on stable `vX.Y.Z` tags independently of the server
 repository. Vendored Moonlight, ENet, and nanors sources are included in Git;
 builds must not depend on sibling checkouts.
 
+Do not restore the retired Python relay/demo or package a Python runtime with
+the presenter. Python scripts in `scripts/` are build/release tooling only.
+
 The main README is for users downloading and running the native application.
 Keep build toolchains, Compose profiles, CI, and headless GUI checks in
 `docs/DEVELOPMENT.md`. Never present `linux-preview`, Xvfb, or a container as
