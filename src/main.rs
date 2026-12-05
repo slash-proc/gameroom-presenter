@@ -19,8 +19,16 @@ const INK: Color32 = Color32::from_rgb(234, 241, 247);
 const MUTED: Color32 = Color32::from_rgb(143, 162, 181);
 const ACCENT: Color32 = Color32::from_rgb(86, 225, 190);
 const AMBER: Color32 = Color32::from_rgb(244, 191, 111);
+const VERSION: &str = match option_env!("GAMEROOM_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("Gameroom {VERSION}");
+        return Ok(());
+    }
     if std::env::args().any(|arg| arg == "--smoke-test") {
         let config = Config::load();
         config
@@ -33,7 +41,7 @@ fn main() -> eframe::Result {
             gameroom::model::directory().join("smoke-test.json"),
             serde_json::to_vec(&serde_json::json!({
                 "ok": true, "application": "Gameroom", "ui": "egui",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": VERSION,
             }))
             .expect("Serialize smoke-test result"),
         )
@@ -306,7 +314,7 @@ impl Gameroom {
                     },
                 );
                 ui.label(
-                    RichText::new(concat!("RELAY CLIENT / ", env!("CARGO_PKG_VERSION")))
+                    RichText::new(format!("RELAY CLIENT / {VERSION}"))
                         .size(11.0)
                         .color(MUTED),
                 );

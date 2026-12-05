@@ -1,5 +1,5 @@
 FROM rust:1.98.0-slim-trixie AS windows-builder
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ninja-build mingw-w64 perl curl python3 pkg-config libssl-dev zip && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake mingw-w64 perl curl jq pkg-config libssl-dev zip && rm -rf /var/lib/apt/lists/*
 RUN rustup target add x86_64-pc-windows-gnu
 WORKDIR /workspace
 ENV TMPDIR=/workspace/build/tmp CARGO_HOME=/workspace/build/cargo-home CARGO_TARGET_DIR=/workspace/build/windows-target
@@ -18,7 +18,7 @@ ENV TMPDIR=/workspace/build/tmp CARGO_HOME=/workspace/build/cargo-home CARGO_TAR
 CMD ["bash", "scripts/build-linux.sh"]
 
 # Build/release tools only; not included in the native application packages.
-FROM python:3.14-slim-trixie AS tooling
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+FROM debian:trixie-slim AS tooling
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl jq && rm -rf /var/lib/apt/lists/*
 WORKDIR /workspace
 ENV TMPDIR=/workspace/build/tmp

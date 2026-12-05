@@ -32,7 +32,8 @@ repository. Vendored Moonlight, ENet, and nanors sources are included in Git;
 builds must not depend on sibling checkouts.
 
 Do not restore the retired Python relay/demo or package a Python runtime with
-the presenter. Python scripts in `scripts/` are build/release tooling only.
+the presenter. Keep build/release automation in the existing shell scripts and
+standard tools. Do not add a scripting runtime just to set versions or copy files.
 
 The main README is for users downloading and running the native application.
 Keep build toolchains, Compose profiles, CI, and headless GUI checks in

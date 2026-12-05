@@ -20,8 +20,11 @@ jobs:
   validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Require a stable SemVer tag
+        id: version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
@@ -29,6 +32,7 @@ jobs:
             echo 'Expected vX.Y.Z without leading zeros, prerelease, or build metadata.' >&2
             exit 1
           }
+          printf 'version=%s\n' "${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: validate
@@ -42,24 +46,23 @@ jobs:
             profile: desktop
             service: linux-build
             extension: tar.gz
+            archive: Gameroom-Linux-x64.tar.gz
           - platform: windows
             profile: windows
             service: windows-build
             extension: zip
+            archive: Gameroom-Windows-x64.zip
     env:
       RELEASE_TAG: ${{ github.ref_name }}
+      GAMEROOM_VERSION: ${{ needs.validate.outputs.version }}
       TMPDIR: ${{ github.workspace }}/build/tmp
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Prepare release version in this checkout
+      - name: Prepare build directory
         run: |
           mkdir -p build/tmp
-          docker compose --profile tools run --build --rm --no-deps tooling \
-            python scripts/test-release-client.py
-          docker compose --profile tools run --build --rm --no-deps tooling \
-            python scripts/release-client.py prepare "$RELEASE_TAG"
       - name: Build and package the native application
         env:
           BUILD_PROFILE: ${{ matrix.profile }}
@@ -68,10 +71,10 @@ jobs:
           docker compose --profile "$BUILD_PROFILE" run --build --rm --no-deps "$BUILD_SERVICE"
       - name: Collect versioned release archive
         env:
-          BUILD_PLATFORM: ${{ matrix.platform }}
+          ARCHIVE: ${{ matrix.archive }}
         run: |
-          docker compose --profile tools run --rm --no-deps tooling \
-            python scripts/release-client.py collect "$RELEASE_TAG" "$BUILD_PLATFORM"
+          mkdir -p build/release
+          cp -- "build/$ARCHIVE" "build/release/Gameroom-$RELEASE_TAG-${ARCHIVE#Gameroom-}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: client-${{ matrix.platform }}

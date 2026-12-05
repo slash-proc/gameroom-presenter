@@ -80,10 +80,10 @@ are independent.
 
 Separate Linux runners build the Linux and Windows packages through Compose.
 The builds need no Sunshine host, Discord token, or private credentials. CI
-stamps the release version into the disposable checkout's `Cargo.toml` and the
-matching root package in `Cargo.lock`, leaving dependency pins intact. The
-version appears in the binary and its smoke-test result. CI packages also
-contain `VERSION.txt`; local builds retain the checked-in manifest version.
+passes the tag version to Rust through `GAMEROOM_VERSION`. The version appears
+in the binary, `--version` output, and its smoke-test result. Packages include
+`VERSION.txt`. Local builds use the version in `Cargo.toml` unless explicitly
+overridden; release builds do not rewrite manifests or lockfiles.
 
 After both platforms build, the workflow uploads these GitHub Release assets:
 
@@ -95,12 +95,6 @@ Publishing uses `GITHUB_TOKEN` with contents-write permission on the publication
 job. No repository-specific Actions secrets are required. Existing release
 assets are not overwritten. The workflow does not sign Windows executables or
 deploy servers.
-
-Check release-version preparation locally with:
-
-```sh
-docker compose --profile tools run --build --rm tooling python scripts/test-release-client.py
-```
 
 ## Capture integration check
 

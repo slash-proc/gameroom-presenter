@@ -7,6 +7,8 @@ x-linux: &linux
     target: linux-builder
   volumes:
     - .:/workspace
+  environment:
+    GAMEROOM_VERSION: ${GAMEROOM_VERSION:-}
 
 services:
   linux-build:
@@ -41,6 +43,8 @@ services:
     profiles: [windows]
     volumes:
       - .:/workspace
+    environment:
+      GAMEROOM_VERSION: ${GAMEROOM_VERSION:-}
 
   windows-wine:
     image: gameroom-wine-check:local

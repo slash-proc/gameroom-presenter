@@ -16,7 +16,7 @@ Dependencies and provenance:
 `dependencies.json` records upstream revisions. To refresh Moonlight explicitly:
 
 ```sh
-docker compose --profile tools run --build --rm tooling python scripts/update-dependencies.py
+docker compose --profile tools run --build --rm tooling bash scripts/update-moonlight.sh
 ```
 
 The update command changes only this presenter project. Server/player dependencies
