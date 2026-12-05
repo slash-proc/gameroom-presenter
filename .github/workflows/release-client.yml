@@ -1,0 +1,113 @@
+name: Release native client
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-client-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require a stable SemVer tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo 'Expected vX.Y.Z without leading zeros, prerelease, or build metadata.' >&2
+            exit 1
+          }
+
+  build:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            profile: desktop
+            service: linux-build
+            extension: tar.gz
+          - platform: windows
+            profile: windows
+            service: windows-build
+            extension: zip
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      TMPDIR: ${{ github.workspace }}/build/tmp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare release version in this checkout
+        run: |
+          mkdir -p build/tmp
+          docker compose --profile tools run --build --rm --no-deps tooling \
+            python scripts/test-release-client.py
+          docker compose --profile tools run --build --rm --no-deps tooling \
+            python scripts/release-client.py prepare "$RELEASE_TAG"
+      - name: Build and package the native application
+        env:
+          BUILD_PROFILE: ${{ matrix.profile }}
+          BUILD_SERVICE: ${{ matrix.service }}
+        run: |
+          docker compose --profile "$BUILD_PROFILE" run --build --rm --no-deps "$BUILD_SERVICE"
+      - name: Collect versioned release archive
+        env:
+          BUILD_PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker compose --profile tools run --rm --no-deps tooling \
+            python scripts/release-client.py collect "$RELEASE_TAG" "$BUILD_PLATFORM"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-${{ matrix.platform }}
+          path: build/release/*.${{ matrix.extension }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: client-*
+          merge-multiple: true
+          path: build/release
+      - name: Checksum and publish both native packages
+        working-directory: build/release
+        run: |
+          sha256sum "Gameroom-$RELEASE_TAG-Linux-x64.tar.gz" \
+            "Gameroom-$RELEASE_TAG-Windows-x64.zip" > SHA256SUMS
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "Gameroom-$RELEASE_TAG-Linux-x64.tar.gz" \
+              "Gameroom-$RELEASE_TAG-Windows-x64.zip" SHA256SUMS
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --title "Gameroom $RELEASE_TAG" \
+              --generate-notes \
+              "Gameroom-$RELEASE_TAG-Linux-x64.tar.gz" \
+              "Gameroom-$RELEASE_TAG-Windows-x64.zip" SHA256SUMS
+          fi

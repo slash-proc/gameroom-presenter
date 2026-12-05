@@ -1,0 +1,9 @@
+.git
+.agents
+.codex
+.aws
+.env
+data
+build
+target
+**/__pycache__

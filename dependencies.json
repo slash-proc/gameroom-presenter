@@ -1,0 +1,14 @@
+{
+  "moonlight": {
+    "repository": "moonlight-stream/moonlight-common-c",
+    "revision": "f007641bd148a0d2f3b611178f4f606facb9156b",
+    "date": "2026-12-04T03:23:35Z"
+  },
+  "desktop": {
+    "rust": "1.98.0", "eframe": "0.38.0", "tokio": "1.54.1",
+    "reqwest": "0.13.5", "windows_openssl": "3.5.10",
+    "windows_openssl_sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+    "lockfile": "Cargo.lock"
+  },
+  "sunshine": { "tag": "v2026.914.233613", "published": "2026-09-15T01:17:17Z" }
+}

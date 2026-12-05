@@ -1,0 +1,98 @@
+name: gameroom-client
+
+x-linux: &linux
+  image: gameroom-linux-builder:local
+  build:
+    context: .
+    target: linux-builder
+  volumes:
+    - .:/workspace
+
+services:
+  linux-build:
+    <<: *linux
+    profiles: [desktop]
+
+  linux-preview:
+    <<: *linux
+    profiles: [desktop]
+    command: ["bash", "scripts/test-linux-gui.sh"]
+
+  native-smoke:
+    <<: *linux
+    profiles: [test]
+    network_mode: host
+    environment:
+      GAMEROOM_DATA: /workspace/build/relay-smoke-data
+      GAMESTREAM_CLIENT: /workspace/build/native-linux/gamestream-client
+      SMOKE_SERVER: ${SMOKE_SERVER:-https://localhost:18443}
+      SMOKE_HOST: ${SMOKE_HOST:-10.2.3.4}
+      GAMEROOM_SMOKE_OUTPUT: ${GAMEROOM_SMOKE_OUTPUT:-/workspace/build/browser}
+      GAMEROOM_SMOKE_PAIRING: ${GAMEROOM_SMOKE_PAIRING:-/workspace/data/pairing}
+      GAMEROOM_SMOKE_BOOTSTRAP: ${GAMEROOM_SMOKE_BOOTSTRAP:-/workspace/data/control/bootstrap.env}
+      GAMEROOM_SMOKE_CA: ${GAMEROOM_SMOKE_CA:-/workspace/data/tls/localhost.crt}
+    command: ["cargo", "run", "--locked", "--release", "--example", "relay-smoke"]
+
+  windows-build:
+    image: gameroom-windows-builder:local
+    build:
+      context: .
+      target: windows-builder
+    profiles: [windows]
+    volumes:
+      - .:/workspace
+
+  windows-wine:
+    image: gameroom-wine-check:local
+    build:
+      context: .
+      target: wine-check
+    profiles: [windows]
+    volumes:
+      - .:/workspace
+
+  tooling:
+    image: gameroom-client-tooling:local
+    build:
+      context: .
+      target: tooling
+    profiles: [tools]
+    volumes:
+      - .:/workspace
+
+  discovery:
+    image: gameroom-client-tooling:local
+    build:
+      context: .
+      target: tooling
+    profiles: [tools]
+    network_mode: host
+    volumes:
+      - .:/workspace
+    command: ["python", "scripts/discover-sunshine.py"]
+
+  legacy-relay:
+    image: gameroom-client-legacy:local
+    build:
+      context: .
+      target: legacy-relay
+    profiles: [legacy]
+    network_mode: host
+    environment:
+      SUNSHINE_HOST: ${SUNSHINE_HOST:-127.0.0.1}
+      SUNSHINE_HTTP_PORT: ${SUNSHINE_HTTP_PORT:-47989}
+      SUNSHINE_APP_ID: ${SUNSHINE_APP_ID:-}
+      SUNSHINE_USERNAME: ${SUNSHINE_USERNAME:-}
+      SUNSHINE_PASSWORD: ${SUNSHINE_PASSWORD:-}
+      AUTO_PAIR: ${AUTO_PAIR:-0}
+      STREAM_SERVER: ${STREAM_SERVER:-wss://localhost:18443/ingest}
+      STREAM_CA: /app/data/tls/localhost.crt
+      RELAY_TOKEN: ${RELAY_TOKEN:-local-example-relay}
+      STREAM_WIDTH: ${STREAM_WIDTH:-3840}
+      STREAM_HEIGHT: ${STREAM_HEIGHT:-2160}
+      STREAM_FPS: ${STREAM_FPS:-120}
+      STREAM_BITRATE: ${STREAM_BITRATE:-60000}
+      STREAM_CODEC: ${STREAM_CODEC:-av1}
+    volumes:
+      - ./data/tls:/app/data/tls:ro
+      - ./data/pairing:/app/data/pairing
