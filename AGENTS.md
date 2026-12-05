@@ -30,3 +30,9 @@ Run project commands from this repository's root. The release workflow builds
 both native platforms on stable `vX.Y.Z` tags independently of the server
 repository. Vendored Moonlight, ENet, and nanors sources are included in Git;
 builds must not depend on sibling checkouts.
+
+The main README is for users downloading and running the native application.
+Keep build toolchains, Compose profiles, CI, and headless GUI checks in
+`docs/DEVELOPMENT.md`. Never present `linux-preview`, Xvfb, or a container as
+the normal way to launch the desktop app. Normal launch is `Gameroom.exe` on
+Windows or the packaged `./gameroom` launcher on Linux.
