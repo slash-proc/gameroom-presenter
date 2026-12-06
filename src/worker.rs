@@ -1,4 +1,5 @@
 use crate::{
+    connection::{ServerSession, server_origin},
     model::{Config, Settings},
     sunshine::Sunshine,
 };
@@ -20,6 +21,7 @@ use tokio_tungstenite::{
 pub enum Command {
     Connect(Config),
     Disconnect,
+    CheckPairing(String),
     Enroll {
         config: Config,
         enrollment_token: String,
@@ -38,11 +40,20 @@ pub enum Command {
 }
 #[derive(Clone, Debug)]
 pub enum Event {
+    Connection(ConnectionState),
     Config(Config),
     Status(String),
     Log(String),
     State(Value),
     Pin(String),
+    Paired(String),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
 }
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -78,26 +89,28 @@ pub fn spawn() -> (stdmpsc::Sender<Command>, stdmpsc::Receiver<Event>) {
 fn emit(tx: &stdmpsc::Sender<Event>, event: Event) {
     let _ = tx.send(event);
 }
-fn hello(config: &Config) -> Value {
-    json!({"type":"hello","device_id":config.device_id,"name":config.device_name,
+fn hello(config: &Config, session: &ServerSession) -> Value {
+    json!({"type":"hello","device_id":session.device_id,"name":config.device_name,
     "settings":config.settings,"saved":config.save_settings,"presets":config.presets,"allow_discord":config.allow_discord,
     "stream_password":config.stream_password})
 }
 async fn send(socket: &mut Socket, value: Value) -> Result<()> {
-    socket.send(Message::Text(value.to_string().into())).await?;
+    tokio::time::timeout(
+        SEND_TIMEOUT,
+        socket.send(Message::Text(value.to_string().into())),
+    )
+    .await??;
     Ok(())
 }
-async fn connect(config: &Config, path: &str) -> Result<Socket> {
-    ensure!(
-        !config.device_token.is_empty(),
-        "Enroll this presenter with a token from the server admin page first"
-    );
-    let mut request = config.ws_url(path)?.into_client_request()?;
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn connect(session: &ServerSession, path: &str) -> Result<Socket> {
+    let mut request = session.ws_url(path)?.as_str().into_client_request()?;
     request.headers_mut().insert(
         "Authorization",
-        format!("Bearer {}", config.device_token).parse()?,
+        format!("Bearer {}", session.token).parse()?,
     );
-    let connector = tokio_tungstenite::Connector::NativeTls(config.tls()?);
+    let connector = tokio_tungstenite::Connector::NativeTls(session.tls.clone());
     let (socket, _) = tokio::time::timeout(
         Duration::from_secs(20),
         connect_async_tls_with_config(request, None, true, Some(connector)),
@@ -118,9 +131,9 @@ async fn stop(stream: &mut Option<Stream>) {
     }
 }
 async fn run(mut rx: mpsc::UnboundedReceiver<Command>, events: stdmpsc::Sender<Event>) {
-    let mut config = Config::load();
+    let mut config = Config::default();
     let mut socket: Option<Socket> = None;
-    let mut desired = false;
+    let mut session: Option<ServerSession> = None;
     let mut stream = None;
     let mut reconnect = tokio::time::interval(Duration::from_secs(3));
     let mut pairing: Option<JoinHandle<()>> = None;
@@ -130,28 +143,96 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Command>, events: stdmpsc::Sender<E
             command=rx.recv()=>{
                 let Some(command)=command else {break};
                 match command {
-                    Command::Connect(c)=>{stop(&mut stream).await;if let Some(mut old)=socket.take(){let _=old.close(None).await;}
-                        config=c;desired=true;emit(&events,Event::Status("Connecting".into()));
-                        match connect(&config,"/control").await {
-                            Ok(mut ws)=>match send(&mut ws,hello(&config)).await {Ok(())=>{socket=Some(ws);emit(&events,Event::Status("Connected · Ready".into()));},Err(e)=>emit(&events,Event::Log(e.to_string()))},
-                            Err(e)=>{emit(&events,Event::Status("Reconnecting".into()));emit(&events,Event::Log(format!("Server: {e:#}")));}
+                    Command::Connect(next_config) => {
+                        let next_session = match ServerSession::new(&next_config) {
+                            Ok(session) => session,
+                            Err(error) => {
+                                emit(&events, Event::Log(format!("Server: {error:#}")));
+                                if session.is_none() {
+                                    emit(&events, Event::Connection(ConnectionState::Disconnected));
+                                }
+                                continue;
+                            }
+                        };
+                        stop(&mut stream).await;
+                        close_control(&mut socket).await;
+                        config = next_config;
+                        emit(&events, Event::Connection(ConnectionState::Connecting));
+                        match open_control(&config, &next_session).await {
+                            Ok(ws) => {
+                                socket = Some(ws);
+                                emit(&events, Event::Connection(ConnectionState::Connected));
+                            }
+                            Err(error) => {
+                                emit(&events, Event::Connection(ConnectionState::Reconnecting));
+                                emit(&events, Event::Log(format!("Server: {error:#}")));
+                            }
+                        }
+                        session = Some(next_session);
+                    }
+                    Command::Disconnect => {
+                        session = None;
+                        stop(&mut stream).await;
+                        close_control(&mut socket).await;
+                        emit(&events, Event::Connection(ConnectionState::Disconnected));
+                    }
+                    Command::Sync(next_config) => {
+                        if let Some(active) = &session {
+                            if server_origin(&next_config.server).ok().as_deref() != Some(active.origin.as_str()) {
+                                emit(&events, Event::Log("Server: Disconnect before switching servers".into()));
+                                continue;
+                            }
+                            if let Some(ws) = socket.as_mut() {
+                                if let Err(error) = send(ws, hello(&next_config, active)).await {
+                                    emit(&events, Event::Log(format!("Server: {error:#}")));
+                                    close_control(&mut socket).await;
+                                    stop(&mut stream).await;
+                                    emit(&events, Event::Connection(ConnectionState::Reconnecting));
+                                }
+                            }
+                        }
+                        config = next_config;
+                        if let Err(error) = config.save() {
+                            emit(&events, Event::Log(format!("Profile: {error:#}")));
                         }
                     }
-                    Command::Disconnect=>{desired=false;stop(&mut stream).await;if let Some(mut ws)=socket.take(){let _=ws.close(None).await;}emit(&events,Event::Status("Disconnected".into()));}
-                    Command::Sync(c)=>{config=c;if let Err(e)=config.save(){emit(&events,Event::Log(e.to_string()));}
-                        if let Some(ws)=socket.as_mut(){if let Err(e)=send(ws,hello(&config)).await{emit(&events,Event::Log(e.to_string()));}}
-                    }
                     Command::Enroll{config:c,enrollment_token}=>{
+                        if session.is_some() {
+                            emit(&events, Event::Log("Registration: Disconnect before enrolling".into()));
+                            continue;
+                        }
                         let result:Result<Config>=async {
-                            ensure!(url::Url::parse(&c.server)?.scheme()=="https","Use an https:// server URL");
-                            let response=c.http()?.post(format!("{}/api/devices",c.server.trim_end_matches('/')))
+                            let origin = server_origin(&c.server)?;
+                            let response=c.http()?.post(format!("{origin}/api/devices"))
                                 .json(&json!({"enrollment_token":enrollment_token})).send().await?;
                             let status=response.status();let value:Value=response.json().await?;
                             ensure!(status.is_success(),"{}",value.get("error").and_then(Value::as_str).unwrap_or("Enrollment failed"));
                             let mut c=c;c.device_id=value["device_id"].as_str().context("Missing device ID")?.into();
-                            c.device_token=value["device_token"].as_str().context("Missing device token")?.into();c.save()?;Ok(c)
+                            c.device_token=value["device_token"].as_str().context("Missing device token")?.into();
+                            c.enrollment_origin = Some(origin);
+                            Ok(c)
                         }.await;
-                        match result {Ok(c)=>{config=c.clone();emit(&events,Event::Config(c));emit(&events,Event::Status("Registered · Connect to go online".into()));},Err(e)=>emit(&events,Event::Log(format!("Registration: {e:#}")))}
+                        match result {
+                            Ok(enrolled) => {
+                                config = enrolled.clone();
+                                emit(&events, Event::Config(enrolled));
+                                emit(&events, Event::Status("Enrolled".into()));
+                                if let Err(error) = config.save() {
+                                    emit(&events, Event::Log(format!("Profile: Enrollment saved in memory only. {error:#}")));
+                                }
+                            }
+                            Err(error) => emit(&events, Event::Log(format!("Registration: {error:#}"))),
+                        }
+                    }
+                    Command::CheckPairing(host)=>{
+                        let events=events.clone();tokio::spawn(async move {
+                            let result=async {Sunshine::new(&host)?.is_paired().await}.await;
+                            match result {
+                                Ok(true)=>emit(&events,Event::Paired(host)),
+                                Ok(false)=>{},
+                                Err(error)=>emit(&events,Event::Log(format!("Sunshine pairing check: {error:#}"))),
+                            }
+                        });
                     }
                     Command::Pair{config:c,pin}=>{
                         if pairing.as_ref().is_some_and(|task|!task.is_finished()){
@@ -160,7 +241,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Command>, events: stdmpsc::Sender<E
                         let events=events.clone();pairing=Some(tokio::spawn(async move {
                             emit(&events,Event::Pin(pin.clone()));emit(&events,Event::Status("Pairing · Enter the PIN in Sunshine".into()));
                             let result=async {let mut sunshine=Sunshine::new(&c.settings.host)?;sunshine.pair(&pin).await}.await;
-                            match result {Ok(())=>{emit(&events,Event::Status("Sunshine paired".into()));emit(&events,Event::Log("Sunshine identity verified and saved".into()));},Err(e)=>{emit(&events,Event::Status("Pairing failed".into()));emit(&events,Event::Log(format!("Pairing: {e:#}")));}}
+                            match result {Ok(())=>{emit(&events,Event::Status("Sunshine paired".into()));emit(&events,Event::Paired(c.settings.host));emit(&events,Event::Log("Sunshine identity verified and saved".into()));},Err(e)=>{emit(&events,Event::Status("Pairing failed".into()));emit(&events,Event::Log(format!("Pairing: {e:#}")));}}
                         }));
                     }
                     Command::Action{action,settings,save_settings,stream_password}=>{
@@ -193,9 +274,10 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Command>, events: stdmpsc::Sender<E
                                             stop(&mut stream).await;config.settings=settings.clone();
                                             if let Some(save)=value["save_settings"].as_bool(){config.save_settings=save;}
                                             let _=config.save();emit(&events,Event::Config(config.clone()));emit(&events,Event::Status("Starting stream".into()));
-                                            let (cancel,receive)=oneshot::channel();let c=config.clone();let events=events.clone();let tx=finished_tx.clone();
+                                            let Some(active) = session.clone() else { continue };
+                                            let (cancel,receive)=oneshot::channel();let events=events.clone();let tx=finished_tx.clone();
                                             let stream_request=request.clone();
-                                            let task=tokio::spawn(async move {let result=publish(c,settings,room,receive,events,request.clone(),tx.clone()).await;
+                                            let task=tokio::spawn(async move {let result=publish(active,settings,room,receive,events,request.clone(),tx.clone()).await;
                                                 let _=tx.send(Finished{request,result});});stream=Some(Stream{request:stream_request,cancel,task});
                                         }
                                         Err(e)=>{if let Some(ws)=socket.as_mut(){let _=send(ws,json!({"type":"result","request_id":request,"ok":false,"error":e.to_string()})).await;}}
@@ -210,8 +292,21 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Command>, events: stdmpsc::Sender<E
                             emit(&events,Event::State(value));
                         }
                     }
-                    Some(Ok(Message::Ping(data)))=>{if let Some(ws)=socket.as_mut(){let _=ws.send(Message::Pong(data)).await;}},
-                    Some(Ok(Message::Close(_)))|Some(Err(_))|None=>{socket=None;stop(&mut stream).await;emit(&events,Event::Status(if desired {"Reconnecting"}else{"Disconnected"}.into()));}
+                    Some(Ok(Message::Ping(_))) => {
+                        // tungstenite queues the automatic Pong when reading Ping.
+                        if let Some(ws) = socket.as_mut() {
+                            if !matches!(tokio::time::timeout(SEND_TIMEOUT, ws.flush()).await, Ok(Ok(()))) {
+                                socket = None;
+                                stop(&mut stream).await;
+                                emit(&events, Event::Connection(ConnectionState::Reconnecting));
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        socket = None;
+                        stop(&mut stream).await;
+                        emit(&events, Event::Connection(ConnectionState::Reconnecting));
+                    }
                     _=>{}
                 }
             }
@@ -220,14 +315,31 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Command>, events: stdmpsc::Sender<E
                 if let Err(ref error)=finished.result {emit(&events,Event::Log(format!("Stream: {error:#}")));emit(&events,Event::Status("Stream error".into()));}
                 if let Some(ws)=socket.as_mut(){let _=send(ws,json!({"type":"result","request_id":finished.request,"ok":finished.result.is_ok(),"error":finished.result.err().map(|e|e.to_string())})).await;}
             }
-            _=reconnect.tick(),if desired && socket.is_none()=>{
-                match connect(&config,"/control").await {Ok(mut ws)=>{if send(&mut ws,hello(&config)).await.is_ok(){socket=Some(ws);emit(&events,Event::Status("Connected · Ready".into()));}},Err(e)=>emit(&events,Event::Log(format!("Reconnect: {e:#}")))}
+            _=reconnect.tick(),if session.is_some() && socket.is_none()=>{
+                if let Some(active) = &session {
+                    match open_control(&config, active).await {
+                        Ok(ws) => { socket = Some(ws); emit(&events, Event::Connection(ConnectionState::Connected)); }
+                        Err(error) => emit(&events, Event::Log(format!("Reconnect: {error:#}"))),
+                    }
+                }
             }
         }
     }
     stop(&mut stream).await;
     if let Some(task) = pairing {
         task.abort();
+    }
+}
+
+async fn open_control(config: &Config, session: &ServerSession) -> Result<Socket> {
+    let mut socket = connect(session, "/control").await?;
+    send(&mut socket, hello(config, session)).await?;
+    Ok(socket)
+}
+
+async fn close_control(socket: &mut Option<Socket>) {
+    if let Some(mut current) = socket.take() {
+        let _ = tokio::time::timeout(SEND_TIMEOUT, current.close(None)).await;
     }
 }
 
@@ -258,7 +370,7 @@ fn process(path: &std::path::Path) -> tokio::process::Command {
     }
 }
 async fn publish(
-    config: Config,
+    session: ServerSession,
     settings: Settings,
     room: String,
     mut cancel: oneshot::Receiver<()>,
@@ -268,7 +380,10 @@ async fn publish(
 ) -> Result<()> {
     let path = native_path()?;
     ensure!(path.exists(), "Native relay is missing: {}", path.display());
-    let output = process(&path).arg("--launch-params").output().await?;
+    let output = tokio::select! {
+        result = tokio::time::timeout(SEND_TIMEOUT, process(&path).kill_on_drop(true).arg("--launch-params").output()) => result??,
+        _ = &mut cancel => return Ok(()),
+    };
     ensure!(
         output.status.success(),
         "Cannot read native launch parameters"
@@ -279,7 +394,11 @@ async fn publish(
         result=sunshine.launch(&settings,&launch_params)=>result?,
         _=&mut cancel=>return Ok(()),
     };
-    let mut ws = connect(&config, &format!("/ingest/{room}")).await?;
+    let ingest_path = format!("/ingest/{room}");
+    let mut ws = tokio::select! {
+        result = connect(&session, &ingest_path) => result?,
+        _ = &mut cancel => return Ok(()),
+    };
     send(
         &mut ws,
         json!({"type":"source","width":settings.width,"height":settings.height,"fps":settings.fps,
@@ -326,7 +445,7 @@ async fn publish(
                 output.read_exact(&mut header).await?;
                 ensure!(&header[..4]==b"GSW1","Native relay returned an invalid media header");
                 let length=u32::from_le_bytes(header[12..16].try_into()?) as usize;
-                ensure!((1..=4*1024*1024-32).contains(&length),"Native media packet too large");
+                ensure!((1..=4*1024*1024).contains(&length),"Native media packet too large");
                 let mut packet=Vec::with_capacity(32+length);packet.extend_from_slice(&header);packet.resize(32+length,0);
                 output.read_exact(&mut packet[32..]).await?;Ok::<_,anyhow::Error>(packet)
             };
@@ -334,10 +453,23 @@ async fn publish(
             loop {
                 tokio::select! {
                     _=&mut cancel=>return Ok(()),
-                    packet=&mut record=>{sink.send(Message::Binary(packet?.into())).await?;break},
+                    packet = &mut record => {
+                        let packet = Message::Binary(packet?.into());
+                        tokio::select! {
+                            result = tokio::time::timeout(SEND_TIMEOUT, sink.send(packet)) => {
+                                result.context("Publishing stalled")??;
+                            }
+                            _ = &mut cancel => return Ok(()),
+                        }
+                        break;
+                    },
                     message=input.next()=>match message {
-                        Some(Ok(Message::Text(text)))=>{if serde_json::from_str::<Value>(&text).ok().is_some_and(|v|v["type"]=="request_idr"){stdin.write_all(b"keyframe\n").await?;}},
-                        Some(Ok(Message::Ping(data)))=>sink.send(Message::Pong(data)).await?,
+                        Some(Ok(Message::Text(text))) => {
+                            if serde_json::from_str::<Value>(&text).ok().is_some_and(|v| v["type"] == "request_idr") {
+                                tokio::time::timeout(SEND_TIMEOUT, stdin.write_all(b"keyframe\n")).await??;
+                            }
+                        }
+                        Some(Ok(Message::Ping(_))) => tokio::time::timeout(SEND_TIMEOUT, sink.flush()).await??,
                         Some(Ok(Message::Close(_)))|None=>anyhow::bail!("Server closed the media connection"),
                         Some(Err(e))=>return Err(e.into()),_=>{}
                     }
@@ -345,8 +477,9 @@ async fn publish(
             }
         }
     }.await;
-    let _ = stdin.write_all(b"stop\n").await;
+    let _ = tokio::time::timeout(SEND_TIMEOUT, stdin.write_all(b"stop\n")).await;
     drop(stdin);
+    drop(output);
     if tokio::time::timeout(Duration::from_secs(8), child.wait())
         .await
         .is_err()
@@ -354,7 +487,7 @@ async fn publish(
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
-    let _ = sink.close().await;
+    let _ = tokio::time::timeout(SEND_TIMEOUT, sink.close()).await;
     log.abort();
     result
 }

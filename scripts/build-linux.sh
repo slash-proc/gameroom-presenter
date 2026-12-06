@@ -4,7 +4,7 @@ cd /workspace
 mkdir -p build/tmp build/logs
 cmake -S native -B build/native-linux -DCMAKE_BUILD_TYPE=Release
 cmake --build build/native-linux -j4
-cargo test --locked --manifest-path Cargo.toml --lib
+cargo test --locked --manifest-path Cargo.toml --lib --bin Gameroom
 cargo build --locked --manifest-path Cargo.toml --release
 rm -rf build/linux
 mkdir -p build/linux/lib

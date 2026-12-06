@@ -202,6 +202,16 @@ impl Sunshine {
         );
         Ok(reply)
     }
+    pub async fn is_paired(&mut self) -> Result<bool> {
+        if self.server.is_none() {
+            return Ok(false);
+        }
+        let info = self.request("serverinfo", false, vec![]).await?;
+        self.https_port = field(&info, "HttpsPort", "47984").parse()?;
+        let info = self.request("serverinfo", true, vec![]).await?;
+        Ok(field(&info, "PairStatus", "0") == "1")
+    }
+
     pub async fn pair(&mut self, pin: &str) -> Result<()> {
         ensure!(
             pin.len() == 4 && pin.bytes().all(|c| c.is_ascii_digit()),

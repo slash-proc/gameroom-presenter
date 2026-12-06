@@ -1,9 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, RichText, Vec2};
 use gameroom::{
-    model::{Config, Preset},
-    worker::{self, Command, Event},
+    model::{Config, Preset, Settings, generate_stream_password},
+    worker::{self, Command, ConnectionState, Event},
 };
 use std::{
     collections::VecDeque,
@@ -11,14 +11,11 @@ use std::{
     time::Duration,
 };
 
-const BG: Color32 = Color32::from_rgb(12, 17, 25);
-const PANEL: Color32 = Color32::from_rgb(20, 28, 39);
-const FIELD: Color32 = Color32::from_rgb(13, 21, 31);
-const BORDER: Color32 = Color32::from_rgb(40, 54, 69);
-const INK: Color32 = Color32::from_rgb(234, 241, 247);
-const MUTED: Color32 = Color32::from_rgb(143, 162, 181);
-const ACCENT: Color32 = Color32::from_rgb(86, 225, 190);
-const AMBER: Color32 = Color32::from_rgb(244, 191, 111);
+mod theme;
+
+const MIN_HEIGHT: f32 = 190.0;
+const WINDOW_MARGIN: i8 = 22;
+const MAX_AUTO_HEIGHT: f32 = 680.0;
 const VERSION: &str = match option_env!("GAMEROOM_VERSION") {
     Some(version) if !version.is_empty() => version,
     _ => env!("CARGO_PKG_VERSION"),
@@ -30,7 +27,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     if std::env::args().any(|arg| arg == "--smoke-test") {
-        let config = Config::load();
+        let config = Config::load().expect("Read smoke-test profile");
         config
             .settings
             .validate()
@@ -52,44 +49,27 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Gameroom")
-            .with_inner_size([1160.0, 900.0])
-            .with_min_inner_size([800.0, 650.0]),
+            .with_inner_size([740.0, 470.0])
+            .with_min_inner_size([600.0, MIN_HEIGHT]),
         ..Default::default()
     };
     eframe::run_native(
         "Gameroom",
         options,
         Box::new(|cc| {
+            let mut app = Gameroom::new();
             style(&cc.egui_ctx);
-            Ok(Box::new(Gameroom::new()))
+            app.appearance.update(&cc.egui_ctx, app.config.theme);
+            Ok(Box::new(app))
         }),
     )
 }
 
 fn style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    let mut visuals = egui::Visuals::dark();
-    visuals.override_text_color = Some(INK);
-    visuals.panel_fill = BG;
-    visuals.window_fill = PANEL;
-    visuals.extreme_bg_color = FIELD;
-    visuals.faint_bg_color = PANEL;
-    visuals.selection.bg_fill = Color32::from_rgb(30, 94, 86);
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.inactive.bg_fill = FIELD;
-    visuals.widgets.inactive.weak_bg_fill = FIELD;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(34, 52, 65);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(34, 52, 65);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(29, 75, 70);
-    visuals.hyperlink_color = ACCENT;
-    ctx.set_visuals(visuals);
-    ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = Vec2::new(12.0, 12.0);
-        s.spacing.button_padding = Vec2::new(16.0, 10.0);
-        s.spacing.interact_size.y = 36.0;
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(10.0, 9.0);
+        s.spacing.button_padding = Vec2::new(12.0, 6.0);
+        s.spacing.interact_size.y = 32.0;
         s.spacing.slider_width = 180.0;
         s.text_styles
             .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
@@ -102,20 +82,36 @@ fn style(ctx: &egui::Context) {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Stream,
+    Capture,
+    Settings,
+    Diagnostics,
+}
+
 struct Gameroom {
     config: Config,
+    appearance: theme::Appearance,
     commands: Sender<Command>,
     events: Receiver<Event>,
-    status: String,
+    tab: Tab,
+    last_fit_height: Option<f32>,
     connected: bool,
+    connection_state: ConnectionState,
     live: bool,
     busy: bool,
+    active_settings: Option<Settings>,
     watch_url: String,
     link_code: String,
     pin: String,
+    paired_host: Option<String>,
+    show_stream_password: bool,
+    password_draft: Option<String>,
+    copy_feedback: Option<(&'static str, f64)>,
     enrollment_token: String,
+    enrolling: bool,
     preset_name: String,
-    selected_preset: String,
     app_id: String,
     logs: VecDeque<String>,
     notice: String,
@@ -124,27 +120,47 @@ struct Gameroom {
 
 impl Gameroom {
     fn new() -> Self {
-        let config = Config::load();
+        let (config, load_error) = match Config::load() {
+            Ok(config) => (config, None),
+            Err(error) => (Config::default(), Some(format!("Profile: {error:#}"))),
+        };
+        let (commands, events) = worker::spawn();
+        let _ = commands.send(Command::CheckPairing(config.settings.host.clone()));
+        let mut app = Self::with_channels(config, commands, events);
+        if let Some(error) = load_error {
+            app.notice = error;
+        }
+        app
+    }
+
+    fn with_channels(config: Config, commands: Sender<Command>, events: Receiver<Event>) -> Self {
         let app_id = config
             .settings
             .app_id
             .map(|n| n.to_string())
             .unwrap_or_default();
-        let (commands, events) = worker::spawn();
         Self {
             config,
+            appearance: theme::Appearance::default(),
             commands,
             events,
-            status: "Ready when you are".into(),
+            tab: Tab::Stream,
+            last_fit_height: None,
             connected: false,
+            connection_state: ConnectionState::Disconnected,
             live: false,
             busy: false,
+            active_settings: None,
             watch_url: String::new(),
             link_code: String::new(),
             pin: "1234".into(),
+            paired_host: None,
+            show_stream_password: false,
+            password_draft: None,
+            copy_feedback: None,
             enrollment_token: String::new(),
+            enrolling: false,
             preset_name: String::new(),
-            selected_preset: "Custom settings".into(),
             app_id,
             logs: VecDeque::new(),
             notice: String::new(),
@@ -157,6 +173,16 @@ impl Gameroom {
     fn send(&mut self, command: Command) {
         if self.commands.send(command).is_err() {
             self.notice = "The background worker has stopped. Restart Gameroom.".into();
+        }
+    }
+
+    fn generate_password(&mut self) {
+        match generate_stream_password() {
+            Ok(password) => {
+                self.config.stream_password = password;
+                self.sync();
+            }
+            Err(error) => self.notice = format!("Could not generate a secure password: {error}"),
         }
     }
 
@@ -180,9 +206,16 @@ impl Gameroom {
             }
         }
         self.notice.clear();
+        let settings = if action == "stop" && self.config.settings.validate().is_err() {
+            self.active_settings
+                .as_ref()
+                .unwrap_or(&self.config.settings)
+        } else {
+            &self.config.settings
+        };
         self.send(Command::Action {
             action: action.into(),
-            settings: self.config.settings.clone(),
+            settings: settings.clone(),
             save_settings: self.config.save_settings,
             stream_password: self.config.stream_password.clone(),
         });
@@ -195,7 +228,14 @@ impl Gameroom {
     fn poll(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Config(config) => {
+                Event::Config(mut config) => {
+                    config.theme = self.config.theme;
+                    if self.enrolling {
+                        self.enrolling = false;
+                        self.enrollment_token.clear();
+                    } else {
+                        self.active_settings = Some(config.settings.clone());
+                    }
                     self.app_id = config
                         .settings
                         .app_id
@@ -203,31 +243,37 @@ impl Gameroom {
                         .unwrap_or_default();
                     self.config = config;
                 }
-                Event::Status(status) => {
-                    let lower = status.to_ascii_lowercase();
-                    if lower.contains("disconnected")
-                        || lower.contains("offline")
-                        || lower.contains("reconnecting")
-                    {
-                        self.connected = false;
+                Event::Connection(state) => {
+                    self.connection_state = state;
+                    self.connected = state == ConnectionState::Connected;
+                    if !self.connected {
                         self.live = false;
+                        self.busy = false;
+                        self.active_settings = None;
                         self.watch_url.clear();
-                    } else if lower.contains("connected") || lower == "idle" {
-                        self.connected = true;
+                        self.link_code.clear();
                     }
-                    if lower == "live" {
-                        self.live = true;
-                    }
-                    if lower == "ready" || lower.contains("stream error") {
-                        self.live = false;
-                    }
-                    self.status = status;
-                    self.busy = lower.contains("starting");
                 }
+                Event::Status(status) => match status.as_str() {
+                    "Starting stream" => self.update_stream_status("starting"),
+                    "Live" => self.update_stream_status("live"),
+                    "Ready" => self.update_stream_status("stopped"),
+                    "Stream error" => self.update_stream_status("error"),
+                    _ => {}
+                },
                 Event::Log(message) => {
-                    if ["Registration:", "Pairing:", "Stream:", "Server:"]
-                        .iter()
-                        .any(|prefix| message.starts_with(prefix))
+                    if message.starts_with("Registration:") {
+                        self.enrolling = false;
+                    }
+                    if [
+                        "Registration:",
+                        "Pairing:",
+                        "Stream:",
+                        "Server:",
+                        "Profile:",
+                    ]
+                    .iter()
+                    .any(|prefix| message.starts_with(prefix))
                     {
                         self.notice = message.clone();
                     }
@@ -242,21 +288,22 @@ impl Gameroom {
                         self.config.settings.host, message
                     )
                 }
+                Event::Paired(host) => {
+                    if host == self.config.settings.host
+                        && (self.notice.starts_with("Open Sunshine → PIN")
+                            || self.notice.starts_with("Pairing:"))
+                    {
+                        self.notice.clear();
+                    }
+                    self.paired_host = Some(host);
+                }
                 Event::State(state) => {
                     if let Some(status) = state.get("status").and_then(|v| v.as_str()) {
-                        self.live = status == "live";
-                        self.busy = status == "starting" || status == "restarting";
-                        self.status = match status {
-                            "live" => "Live · your friends have a front row seat".into(),
-                            "starting" => "Starting your stream…".into(),
-                            "idle" | "stopped" => "Connected · ready to stream".into(),
-                            other => other.into(),
-                        };
-                        if status == "stopped" || status == "idle" {
-                            self.watch_url.clear();
-                        }
+                        self.update_stream_status(status);
                     }
-                    if let Some(url) = state.get("watch_url").and_then(|v| v.as_str()) {
+                    if self.live
+                        && let Some(url) = state.get("watch_url").and_then(|v| v.as_str())
+                    {
                         self.watch_url = url.into();
                     }
                     if let Some(code) = state
@@ -273,8 +320,9 @@ impl Gameroom {
                     if let Some(settings) = state
                         .get("settings")
                         .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok())
+                        .and_then(|v| serde_json::from_value::<Settings>(v).ok())
                     {
+                        self.app_id = settings.app_id.map(|n| n.to_string()).unwrap_or_default();
                         self.config.settings = settings;
                     }
                 }
@@ -282,603 +330,704 @@ impl Gameroom {
         }
     }
 
+    fn update_stream_status(&mut self, status: &str) {
+        match status {
+            "starting" | "restarting" => {
+                self.live = false;
+                self.busy = true;
+            }
+            "live" => {
+                self.live = true;
+                self.busy = false;
+                self.active_settings
+                    .get_or_insert_with(|| self.config.settings.clone());
+            }
+            "stopped" | "idle" | "error" => {
+                self.live = false;
+                self.busy = false;
+                self.active_settings = None;
+                self.watch_url.clear();
+                self.copy_feedback = None;
+            }
+            _ => {}
+        }
+    }
+
     fn header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Gameroom").size(21.0).strong());
+            ui.add_space(12.0);
+            for (tab, title) in [
+                (Tab::Stream, "Stream"),
+                (Tab::Capture, "Capture"),
+                (Tab::Settings, "Settings"),
+                (Tab::Diagnostics, "Diagnostics"),
+            ] {
+                ui.selectable_value(&mut self.tab, tab, title);
+            }
+        });
+        ui.separator();
+    }
+
+    fn stream(&mut self, ui: &mut egui::Ui) {
+        let password_ready = (1..=256).contains(&self.config.stream_password.len());
+        let streaming = self.live || self.busy;
+        let (status, color) = if self.live {
+            ("Live", ui.visuals().hyperlink_color)
+        } else if self.busy {
+            ("Starting", ui.visuals().hyperlink_color)
+        } else if self.connected && password_ready {
+            ("Ready", ui.visuals().hyperlink_color)
+        } else {
+            ("Idle", ui.visuals().weak_text_color())
+        };
+        section_heading(ui, "Stream", status, color);
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 11.0, ACCENT);
-            let inner = rect.shrink(9.0);
-            ui.painter()
-                .rect_stroke(inner, 3.0, Stroke::new(2.0, BG), egui::StrokeKind::Inside);
-            ui.painter().line_segment(
-                [inner.left_bottom(), inner.right_top()],
-                Stroke::new(2.0, BG),
-            );
             ui.vertical(|ui| {
-                ui.label(RichText::new("gameroom").size(23.0).strong());
-                ui.label(
-                    RichText::new("YOUR STREAM, TOGETHER")
-                        .size(9.0)
-                        .color(MUTED)
-                        .extra_letter_spacing(1.6),
-                );
+                label(ui, "Preset");
+                if streaming {
+                    let settings = self
+                        .active_settings
+                        .as_ref()
+                        .unwrap_or(&self.config.settings);
+                    ui.label(self.preset_for(settings));
+                } else {
+                    self.preset_picker(ui);
+                }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                pill(
-                    ui,
-                    if self.live {
-                        "LIVE"
-                    } else if self.connected {
-                        "CONNECTED"
-                    } else {
-                        "OFFLINE"
-                    },
-                    if self.live || self.connected {
-                        ACCENT
-                    } else {
-                        MUTED
-                    },
-                );
-                ui.label(
-                    RichText::new(format!("RELAY CLIENT / {VERSION}"))
-                        .size(11.0)
-                        .color(MUTED),
-                );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
+                if streaming {
+                    if ui.button("Stop stream").clicked() {
+                        self.action("stop");
+                    }
+                } else if ui
+                    .add_enabled(
+                        self.connected && password_ready,
+                        self.appearance.primary("Start stream"),
+                    )
+                    .clicked()
+                {
+                    self.action("start");
+                }
             });
         });
-        ui.add_space(12.0);
+        if !self.connected {
+            let message = match self.connection_state {
+                ConnectionState::Connecting => "Connecting to the relay.",
+                ConnectionState::Reconnecting => "Reconnecting to the relay.",
+                _ => "Connect to the relay to start a stream.",
+            };
+            ui.label(RichText::new(message).weak());
+        } else if !password_ready && !streaming {
+            ui.label(RichText::new("Set a stream password to start.").weak());
+        }
+
+        let settings = self
+            .active_settings
+            .as_ref()
+            .filter(|_| streaming)
+            .unwrap_or(&self.config.settings);
+        ui.horizontal_wrapped(|ui| {
+            let source = match settings.app_id {
+                Some(id) => format!("App {id} ({})", settings.host),
+                None => format!("Desktop ({})", settings.host),
+            };
+            for (title, value) in [
+                ("Source", source),
+                (
+                    "Resolution",
+                    format!("{} × {}", settings.width, settings.height),
+                ),
+                ("Frame rate", format!("{} fps", settings.fps)),
+                (
+                    "Bitrate",
+                    format!("{} Mbps", settings.bitrate as f64 / 1000.0),
+                ),
+                ("Codec", codec_name(&settings.codec).into()),
+            ] {
+                ui.vertical(|ui| {
+                    label(ui, title);
+                    ui.label(value);
+                });
+                ui.add_space(12.0);
+            }
+        });
         ui.separator();
-        ui.add_space(12.0);
-    }
 
-    fn hero(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::new().fill(Color32::from_rgb(19, 39, 43)).corner_radius(18)
-            .stroke(Stroke::new(1.0, Color32::from_rgb(36, 76, 76)))
-            .inner_margin(24).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(if self.live { "A little closer, from anywhere." } else { "Your desktop. Their front row." }).size(28.0).strong());
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(&self.status).color(if self.live { ACCENT } else { MUTED }));
-                    });
-                });
-                ui.add_space(13.0);
-                ui.horizontal_wrapped(|ui| {
-                    let start = egui::Button::new(RichText::new(if self.busy { "Starting…" } else { "Start stream" }).color(BG).strong())
-                        .fill(ACCENT).corner_radius(9).min_size(Vec2::new(150.0, 42.0));
-                    if ui.add_enabled(self.connected && !self.busy && !self.live, start).clicked() { self.action("start"); }
-                    if ui.add_enabled(self.connected && (self.live || self.busy), egui::Button::new("Stop").min_size(Vec2::new(90.0, 42.0))).clicked() { self.action("stop"); }
-                    if ui.add_enabled(self.connected && self.live, egui::Button::new("Apply changes").min_size(Vec2::new(125.0, 42.0))).on_hover_text("Reconnect capture with these settings; the viewing link stays the same.").clicked() { self.sync(); self.action("settings"); }
-                    if !self.watch_url.is_empty() && ui.button("Copy link").clicked() {
-                        ui.ctx().copy_text(self.watch_url.clone()); self.notice="Viewing link copied.".into();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{} × {}  /  {} FPS  /  {} Mbps", self.config.settings.width,
-                            self.config.settings.height, self.config.settings.fps, self.config.settings.bitrate / 1000)).color(MUTED).size(12.0));
-                    });
-                });
-            });
-        ui.add_space(8.0);
-    }
-
-    fn source(&mut self, ui: &mut egui::Ui) {
-        card(
-            ui,
-            "01",
-            "Sunshine source",
-            "The computer you want to share.",
-            |ui| {
-                field(
-                    ui,
-                    "HOST ADDRESS",
-                    &mut self.config.settings.host,
-                    "192.168.1.10",
-                );
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        label(ui, "PAIRING PIN");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.pin)
-                                .desired_width(80.0)
-                                .char_limit(4),
-                        );
-                    });
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.add_space(23.0);
-                        if ui.button("Pair with Sunshine").clicked() {
-                            self.notice = format!(
-                                "Open Sunshine → PIN on {} and enter {}.",
-                                self.config.settings.host, self.pin
-                            );
-                            self.send(Command::Pair {
-                                config: self.config.clone(),
-                                pin: self.pin.clone(),
-                            });
-                        }
-                    });
-                });
-                ui.label(
-                    RichText::new("Enter this PIN in Sunshine when pairing is requested.")
-                        .size(12.0)
-                        .color(MUTED),
-                );
-                ui.add_space(3.0);
-                label(ui, "APPLICATION ID · OPTIONAL");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.app_id)
-                            .hint_text("Auto-select Desktop")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    self.config.settings.app_id = self.app_id.parse().ok();
+        if self.live && !self.watch_url.is_empty() {
+            label(ui, "Viewing link");
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(self.appearance.primary("Copy link")).clicked() {
+                    self.copy(ui, self.watch_url.clone(), "Link copied.");
                 }
-            },
-        );
+                ui.hyperlink_to("Open player", &self.watch_url);
+            });
+        }
+        self.password(ui);
+        ui.separator();
+        self.relay(ui);
+    }
+
+    fn password(&mut self, ui: &mut egui::Ui) {
+        let set = !self.config.stream_password.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Stream password");
+            ui.label(RichText::new(if set { "Set" } else { "Not set" }).weak());
+            if self.live && set && ui.button("Copy password").clicked() {
+                self.copy(ui, self.config.stream_password.clone(), "Password copied.");
+            }
+            if self.password_draft.is_none()
+                && ui
+                    .button(if set { "Change" } else { "Set password" })
+                    .clicked()
+            {
+                self.password_draft = Some(String::new());
+            }
+            if let Some((message, until)) = self.copy_feedback
+                && ui.input(|input| input.time) < until
+            {
+                ui.label(RichText::new(message).weak());
+            }
+        });
+        let Some(draft) = &mut self.password_draft else {
+            return;
+        };
+        let mut save = false;
+        let mut generate = false;
+        let mut cancel = false;
+        ui.horizontal_wrapped(|ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(draft)
+                    .password(!self.show_stream_password)
+                    .hint_text("New password")
+                    .desired_width(200.0),
+            );
+            save = ui
+                .add_enabled((1..=256).contains(&draft.len()), egui::Button::new("Save"))
+                .clicked()
+                || ((1..=256).contains(&draft.len())
+                    && response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+            if ui
+                .button(if self.show_stream_password {
+                    "Hide"
+                } else {
+                    "Show"
+                })
+                .clicked()
+            {
+                self.show_stream_password = !self.show_stream_password;
+            }
+            generate = ui.button("Generate").clicked();
+            cancel = ui.button("Cancel").clicked();
+        });
+        if self.live {
+            ui.label(RichText::new("Changing the password reconnects viewers.").weak());
+        }
+        if save {
+            self.config.stream_password = std::mem::take(draft);
+            self.sync();
+        }
+        if generate {
+            self.generate_password();
+        }
+        if save || generate || cancel {
+            self.password_draft = None;
+            self.show_stream_password = false;
+        }
+    }
+
+    fn copy(&mut self, ui: &egui::Ui, value: String, feedback: &'static str) {
+        ui.ctx().copy_text(value);
+        self.copy_feedback = Some((feedback, ui.input(|input| input.time) + 2.5));
+    }
+
+    fn preset_for(&self, settings: &Settings) -> &str {
+        self.config
+            .presets
+            .iter()
+            .find(|preset| &preset.settings == settings)
+            .map_or("Custom settings", |preset| preset.name.as_str())
+    }
+
+    fn preset_picker(&mut self, ui: &mut egui::Ui) {
+        let mut selected = None;
+        egui::ComboBox::from_id_salt("preset")
+            .selected_text(self.preset_for(&self.config.settings))
+            .width(210.0)
+            .show_ui(ui, |ui| {
+                if self.config.presets.is_empty() {
+                    ui.label("No saved presets");
+                }
+                for (index, preset) in self.config.presets.iter().enumerate() {
+                    if ui
+                        .selectable_label(preset.settings == self.config.settings, &preset.name)
+                        .clicked()
+                    {
+                        selected = Some(index);
+                    }
+                }
+            });
+        if let Some(index) = selected {
+            let previous_host = self.config.settings.host.clone();
+            self.config.settings = self.config.presets[index].settings.clone();
+            self.app_id = self
+                .config
+                .settings
+                .app_id
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            if previous_host != self.config.settings.host {
+                self.send(Command::CheckPairing(self.config.settings.host.clone()));
+            }
+            self.sync();
+        }
+    }
+
+    fn capture(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Sunshine");
+        label(ui, "Host address");
+        if ui
+            .add(egui::TextEdit::singleline(&mut self.config.settings.host).desired_width(280.0))
+            .lost_focus()
+            && !self.config.settings.host.trim().is_empty()
+        {
+            self.send(Command::CheckPairing(self.config.settings.host.clone()));
+        }
+        let paired = self.paired_host.as_deref() == Some(self.config.settings.host.as_str());
+        if paired {
+            ui.label(RichText::new("Paired").color(ui.visuals().hyperlink_color));
+        } else {
+            self.pairing_controls(ui, "Pair with Sunshine");
+        }
+        egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
+            if paired {
+                self.pairing_controls(ui, "Pair again");
+            }
+            field(ui, "Application ID", &mut self.app_id, "Desktop");
+            self.config.settings.app_id = self.app_id.parse().ok();
+        });
+
+        ui.separator();
+        ui.heading("Video");
+        self.quality(ui);
+        if self.live && self.active_settings.as_ref() != Some(&self.config.settings) {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(self.appearance.primary("Apply changes")).clicked() {
+                    self.action("settings");
+                }
+                ui.label(RichText::new("Capture restarts. The viewing link stays active.").weak());
+            });
+        }
+        ui.separator();
+        egui::CollapsingHeader::new("Manage presets").show(ui, |ui| self.manage_presets(ui));
+    }
+
+    fn pairing_controls(&mut self, ui: &mut egui::Ui, title: &str) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Pairing PIN");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.pin)
+                    .desired_width(55.0)
+                    .char_limit(4),
+            );
+            let valid = self.pin.len() == 4 && self.pin.bytes().all(|b| b.is_ascii_digit());
+            if ui.add_enabled(valid, egui::Button::new(title)).clicked() {
+                self.notice = format!(
+                    "Open Sunshine → PIN on {} and enter {}.",
+                    self.config.settings.host, self.pin
+                );
+                self.send(Command::Pair {
+                    config: self.config.clone(),
+                    pin: self.pin.clone(),
+                });
+            }
+        });
     }
 
     fn quality(&mut self, ui: &mut egui::Ui) {
-        card(
-            ui,
-            "02",
-            "Picture & performance",
-            "Tune the stream for your room.",
-            |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        label(ui, "RESOLUTION");
-                        let title = format!(
-                            "{} × {}",
-                            self.config.settings.width, self.config.settings.height
-                        );
-                        egui::ComboBox::from_id_salt("resolution")
-                            .selected_text(title)
-                            .width(180.0)
-                            .show_ui(ui, |ui| {
-                                for (w, h, title) in [
-                                    (3840, 2160, "4K · 3840 × 2160"),
-                                    (2560, 1440, "1440p · 2560 × 1440"),
-                                    (1920, 1080, "1080p · 1920 × 1080"),
-                                    (1280, 720, "720p · 1280 × 720"),
-                                ] {
-                                    if ui
-                                        .selectable_label(
-                                            self.config.settings.width == w
-                                                && self.config.settings.height == h,
-                                            title,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.config.settings.width = w;
-                                        self.config.settings.height = h;
-                                    }
-                                }
-                            });
+        let settings = &mut self.config.settings;
+        ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
+                label(ui, "Resolution");
+                egui::ComboBox::from_id_salt("resolution")
+                    .selected_text(format!("{} × {}", settings.width, settings.height))
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        for (width, height) in
+                            [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720)]
+                        {
+                            if ui
+                                .selectable_label(
+                                    (settings.width, settings.height) == (width, height),
+                                    format!("{width} × {height}"),
+                                )
+                                .clicked()
+                            {
+                                settings.width = width;
+                                settings.height = height;
+                            }
+                        }
                     });
-                    ui.vertical(|ui| {
-                        label(ui, "FRAME RATE");
-                        egui::ComboBox::from_id_salt("fps")
-                            .selected_text(format!("{} FPS", self.config.settings.fps))
-                            .width(110.0)
-                            .show_ui(ui, |ui| {
-                                for fps in [24, 30, 60, 90, 120, 144, 165, 240] {
-                                    ui.selectable_value(
-                                        &mut self.config.settings.fps,
-                                        fps,
-                                        format!("{fps} FPS"),
-                                    );
-                                }
-                            });
+            });
+            ui.vertical(|ui| {
+                label(ui, "Frame rate");
+                egui::ComboBox::from_id_salt("fps")
+                    .selected_text(format!("{} fps", settings.fps))
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        for fps in [24, 30, 60, 90, 120, 144, 165, 240] {
+                            ui.selectable_value(&mut settings.fps, fps, format!("{fps} fps"));
+                        }
                     });
-                });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut self.config.settings.width)
-                            .range(1..=8192)
-                            .suffix(" px")
-                            .speed(8),
-                    );
-                    ui.label(RichText::new("×").color(MUTED));
-                    ui.add(
-                        egui::DragValue::new(&mut self.config.settings.height)
-                            .range(1..=8192)
-                            .suffix(" px")
-                            .speed(8),
-                    );
-                    ui.label(RichText::new("custom size").size(11.0).color(MUTED));
-                });
-                label(ui, "VIDEO CODEC");
-                ui.horizontal(|ui| {
-                    for (value, title) in [("av1", "AV1"), ("hevc", "HEVC"), ("h264", "H.264")] {
-                        ui.selectable_value(&mut self.config.settings.codec, value.into(), title);
-                    }
-                });
-                ui.label(RichText::new(match self.config.settings.codec.as_str() {
-                "av1" => "Efficient quality. Works in current Firefox and Chromium with AV1 decoding.",
-                "hevc" => "Excellent quality and low latency. Browser support varies.",
-                _ => "Broad browser support, with more bandwidth for the same quality.",
-            }).size(12.0).color(MUTED));
-                ui.horizontal(|ui| {
-                    label(ui, "BITRATE");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{} Mbps", self.config.settings.bitrate / 1000))
-                                .color(ACCENT)
-                                .strong(),
-                        );
-                    });
-                });
-                let mut mbps = self.config.settings.bitrate as f64 / 1000.0;
-                ui.scope(|ui| {
-                    ui.spacing_mut().slider_width = ui.available_width();
-                    ui.add(
-                        egui::Slider::new(&mut mbps, 1.0..=150.0)
-                            .step_by(1.0)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("1 Mbps").small().color(MUTED));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("150 Mbps").small().color(MUTED));
-                    });
-                });
-                self.config.settings.bitrate = (mbps * 1000.0).round() as u32;
-                label(ui, "Stream password");
+            });
+            ui.vertical(|ui| {
+                label(ui, "Bitrate (Mbps)");
+                let mut mbps = settings.bitrate as f64 / 1000.0;
                 if ui
                     .add(
-                        egui::TextEdit::singleline(&mut self.config.stream_password)
-                            .password(true)
-                            .hint_text("Required for viewers outside Discord")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .lost_focus()
-                {
-                    self.sync();
-                }
-                if ui
-                    .checkbox(
-                        &mut self.config.save_settings,
-                        "Save settings for the next stream",
+                        egui::DragValue::new(&mut mbps)
+                            .range(1.0..=300.0)
+                            .speed(1.0),
                     )
                     .changed()
                 {
-                    self.sync();
+                    settings.bitrate = (mbps * 1000.0).round() as u32;
                 }
-            },
-        );
-    }
-
-    fn presets(&mut self, ui: &mut egui::Ui) {
-        card(
-            ui,
-            "",
-            "Your presets",
-            "One click to set the scene.",
-            |ui| {
-                ui.horizontal(|ui| {
-                    let mut selected = None;
-                    egui::ComboBox::from_id_salt("preset")
-                        .selected_text(&self.selected_preset)
-                        .width(190.0)
-                        .show_ui(ui, |ui| {
-                            for (i, preset) in self.config.presets.iter().enumerate() {
-                                if ui
-                                    .selectable_label(
-                                        preset.name == self.selected_preset,
-                                        &preset.name,
-                                    )
-                                    .clicked()
-                                {
-                                    selected = Some(i);
-                                }
-                            }
-                            if self.config.presets.is_empty() {
-                                ui.label(RichText::new("No presets yet").color(MUTED));
-                            }
-                        });
-                    if let Some(index) = selected {
-                        self.config.settings = self.config.presets[index].settings.clone();
-                        self.selected_preset = self.config.presets[index].name.clone();
-                        self.app_id = self
-                            .config
-                            .settings
-                            .app_id
-                            .map(|n| n.to_string())
-                            .unwrap_or_default();
-                        self.sync();
-                    }
-                    if ui
-                        .add_enabled(
-                            self.config
-                                .presets
-                                .iter()
-                                .any(|p| p.name == self.selected_preset),
-                            egui::Button::new("Delete"),
-                        )
-                        .clicked()
-                    {
-                        self.config
-                            .presets
-                            .retain(|p| p.name != self.selected_preset);
-                        self.selected_preset = "Custom settings".into();
-                        self.sync();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.preset_name)
-                            .hint_text("Give this setup a name")
-                            .desired_width(190.0),
-                    );
-                    if ui
-                        .add_enabled(
-                            !self.preset_name.trim().is_empty(),
-                            egui::Button::new("Save preset"),
-                        )
-                        .clicked()
-                    {
-                        let name = self.preset_name.trim().to_string();
-                        self.config.presets.retain(|p| p.name != name);
-                        self.config.presets.push(Preset {
-                            name: name.clone(),
-                            settings: self.config.settings.clone(),
-                        });
-                        self.selected_preset = name;
-                        self.preset_name.clear();
-                        self.sync();
-                    }
-                });
-            },
-        );
-    }
-
-    fn sharing(&mut self, ui: &mut egui::Ui) {
-        card(
-            ui,
-            "03",
-            "Bring your friends",
-            "A private link. A shared moment.",
-            |ui| {
-                if self.watch_url.is_empty() {
-                    ui.label(
-                        RichText::new("Your viewing link appears when the stream is ready.")
-                            .color(MUTED),
-                    );
-                } else {
-                    ui.horizontal(|ui| {
-                        if ui.button("Copy viewing link").clicked() {
-                            ui.ctx().copy_text(self.watch_url.clone());
-                            self.notice = "Viewing link copied.".into();
-                        }
-                        ui.hyperlink_to("Open player", &self.watch_url);
-                    });
-                    ui.label(
-                        RichText::new("Anyone with this link can watch until you stop the stream.")
-                            .small()
-                            .color(MUTED),
-                    );
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("DISCORD").size(11.0).color(MUTED).strong());
-                    pill(ui, "/stream", Color32::from_rgb(168, 166, 255));
-                });
-                if ui
-                    .checkbox(
-                        &mut self.config.allow_discord,
-                        "Allow my linked Discord account to start streams",
-                    )
-                    .changed()
-                {
-                    self.sync();
-                }
-                if ui
-                    .add_enabled(self.connected, egui::Button::new("Link Discord account"))
-                    .clicked()
-                {
-                    self.action("link");
-                }
-                if !self.link_code.is_empty() {
-                    let command = format!("/linkrelay {}", self.link_code);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&command).monospace().color(ACCENT));
-                        if ui.small_button("Copy").clicked() {
-                            ui.ctx().copy_text(command.clone());
+            });
+            ui.vertical(|ui| {
+                label(ui, "Codec");
+                egui::ComboBox::from_id_salt("codec")
+                    .selected_text(codec_name(&settings.codec))
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        for codec in ["av1", "hevc", "h264"] {
+                            ui.selectable_value(
+                                &mut settings.codec,
+                                codec.into(),
+                                codec_name(codec),
+                            );
                         }
                     });
-                    ui.label(
-                        RichText::new(
-                            "Run this command in Discord. The code expires in five minutes.",
-                        )
-                        .small()
-                        .color(MUTED),
-                    );
-                }
-                ui.label(
-                    RichText::new("Saved settings or a preset let /stream start immediately.")
-                        .small()
-                        .color(MUTED),
+            });
+        });
+        egui::CollapsingHeader::new("Custom dimensions").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Width");
+                ui.add(
+                    egui::DragValue::new(&mut settings.width)
+                        .range(1..=8192)
+                        .suffix(" px"),
                 );
-            },
-        );
+                ui.label("Height");
+                ui.add(
+                    egui::DragValue::new(&mut settings.height)
+                        .range(1..=8192)
+                        .suffix(" px"),
+                );
+            });
+        });
     }
 
-    fn server(&mut self, ui: &mut egui::Ui) {
-        card(
-            ui,
-            "",
-            "Relay connection",
-            "Your bridge from Sunshine to the web.",
-            |ui| {
-                field(
-                    ui,
-                    "SERVER URL",
-                    &mut self.config.server,
-                    "https://your-server:18443",
-                );
-                field(ui, "THIS DEVICE", &mut self.config.device_name, "Gaming PC");
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!self.connected, egui::Button::new("Connect"))
-                        .clicked()
-                    {
-                        self.notice.clear();
-                        self.status = "Connecting…".into();
-                        self.send(Command::Connect(self.config.clone()));
+    fn manage_presets(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preset_name)
+                    .hint_text("Preset name")
+                    .desired_width(180.0),
+            );
+            let name = self.preset_name.trim();
+            if ui
+                .add_enabled(!name.is_empty(), egui::Button::new("Save preset"))
+                .clicked()
+            {
+                self.config.presets.retain(|preset| preset.name != name);
+                self.config.presets.push(Preset {
+                    name: name.into(),
+                    settings: self.config.settings.clone(),
+                });
+                self.preset_name.clear();
+                self.sync();
+            }
+        });
+        let mut delete = None;
+        for (index, preset) in self.config.presets.iter().enumerate() {
+            ui.push_id(index, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&preset.name);
+                    if ui.small_button("Delete").clicked() {
+                        delete = Some(index);
                     }
-                    if ui
-                        .add_enabled(self.connected, egui::Button::new("Disconnect"))
-                        .clicked()
-                    {
+                });
+            });
+        }
+        if let Some(index) = delete {
+            self.config.presets.remove(index);
+            self.sync();
+        }
+    }
+
+    fn relay(&mut self, ui: &mut egui::Ui) {
+        let disconnected = self.connection_state == ConnectionState::Disconnected;
+        let enrolled = self.config.enrolled_for_selected_server();
+        let (status, color) = match self.connection_state {
+            ConnectionState::Connected => ("Connected", ui.visuals().hyperlink_color),
+            ConnectionState::Connecting => ("Connecting", ui.visuals().weak_text_color()),
+            ConnectionState::Reconnecting => ("Reconnecting", ui.visuals().warn_fg_color),
+            ConnectionState::Disconnected if self.enrolling => {
+                ("Enrolling", ui.visuals().weak_text_color())
+            }
+            ConnectionState::Disconnected if enrolled => {
+                ("Disconnected", ui.visuals().weak_text_color())
+            }
+            ConnectionState::Disconnected => ("Not enrolled", ui.visuals().warn_fg_color),
+        };
+        section_heading(ui, "Relay", status, color);
+        ui.horizontal_wrapped(|ui| {
+            let address_width = (ui.available_width() * 0.46).clamp(210.0, 340.0);
+            ui.vertical(|ui| {
+                label(ui, "Server URL");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.config.server)
+                        .desired_width(address_width)
+                        .interactive(disconnected && !self.enrolling),
+                );
+            });
+            ui.vertical(|ui| {
+                label(ui, "Device name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.config.device_name)
+                        .desired_width(170.0)
+                        .interactive(disconnected && !self.enrolling),
+                );
+            });
+            ui.vertical(|ui| {
+                ui.add_space(24.0);
+                if !disconnected {
+                    if ui.button("Disconnect").clicked() {
                         self.send(Command::Disconnect);
                         self.connected = false;
                         self.live = false;
+                        self.busy = false;
+                        self.active_settings = None;
                         self.watch_url.clear();
                     }
-                });
-                egui::CollapsingHeader::new(if self.config.device_token.is_empty() {
-                    "Set up this device"
-                } else {
-                    "Credentials & certificates"
-                })
-                .default_open(self.config.device_token.is_empty())
-                .show(ui, |ui| {
-                    field(
-                        ui,
-                        "TRUSTED CERTIFICATE · OPTIONAL",
-                        &mut self.config.certificate,
-                        "Path to server CA certificate (.pem)",
-                    );
+                } else if enrolled && ui.add(self.appearance.primary("Connect")).clicked() {
+                    self.notice.clear();
+                    self.connection_state = ConnectionState::Connecting;
+                    self.send(Command::Connect(self.config.clone()));
+                }
+            });
+        });
+        if disconnected && !self.config.enrolled_for_selected_server() {
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
                     label(ui, "Enrollment token");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.enrollment_token)
                             .password(true)
-                            .hint_text("Generated on the server admin page")
-                            .desired_width(f32::INFINITY),
+                            .hint_text("Paste token")
+                            .desired_width(250.0)
+                            .interactive(!self.enrolling),
                     );
+                });
+                ui.vertical(|ui| {
+                    ui.add_space(24.0);
                     if ui
                         .add_enabled(
-                            !self.enrollment_token.trim().is_empty(),
-                            egui::Button::new("Enroll this device"),
+                            !self.enrolling && !self.enrollment_token.trim().is_empty(),
+                            self.appearance.primary("Enroll device"),
                         )
                         .clicked()
                     {
-                        self.send(Command::Enroll {
-                            config: self.config.clone(),
-                            enrollment_token: self.enrollment_token.clone(),
-                        });
-                        self.enrollment_token.clear();
+                        self.notice.clear();
+                        self.enrolling = self
+                            .commands
+                            .send(Command::Enroll {
+                                config: self.config.clone(),
+                                enrollment_token: self.enrollment_token.trim().into(),
+                            })
+                            .is_ok();
+                        if !self.enrolling {
+                            self.notice =
+                                "The background worker has stopped. Restart Gameroom.".into();
+                        }
                     }
-                    if !self.config.device_id.is_empty() {
-                        ui.label(
-                            RichText::new(format!("Device ID: {}", self.config.device_id))
-                                .small()
-                                .color(MUTED),
-                        );
-                    }
-                    label(ui, "DEVICE TOKEN");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.config.device_token)
-                            .password(true)
-                            .hint_text("Created by enrollment")
-                            .desired_width(f32::INFINITY),
-                    );
                 });
-            },
+            });
+        }
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Appearance");
+        let previous = self.config.theme;
+        label(ui, "Theme");
+        let selected = theme::CHOICES
+            .iter()
+            .find(|(value, _)| *value == previous)
+            .map_or("System", |(_, name)| *name);
+        egui::ComboBox::from_id_salt("theme")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for (value, name) in theme::CHOICES {
+                    ui.selectable_value(&mut self.config.theme, value, name);
+                }
+            });
+        if self.config.theme != previous {
+            self.appearance.update(ui.ctx(), self.config.theme);
+        }
+        ui.separator();
+        ui.heading("Discord");
+        if ui
+            .add_enabled(self.connected, egui::Button::new("Link Discord account"))
+            .clicked()
+        {
+            self.action("link");
+        }
+        if !self.link_code.is_empty() {
+            let command = format!("/linkrelay {}", self.link_code);
+            ui.horizontal_wrapped(|ui| {
+                ui.monospace(&command);
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(command);
+                }
+            });
+            ui.label(RichText::new("Run in Discord within five minutes.").weak());
+        }
+        let permission_changed = ui
+            .checkbox(
+                &mut self.config.allow_discord,
+                "Allow my linked Discord account to start streams",
+            )
+            .changed();
+        let saved_settings_changed = ui
+            .checkbox(
+                &mut self.config.save_settings,
+                "Use current settings for /stream",
+            )
+            .changed();
+        if permission_changed || saved_settings_changed {
+            self.sync();
+        }
+        ui.separator();
+        ui.heading("Relay");
+        egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
+            ui.add_enabled_ui(
+                self.connection_state == ConnectionState::Disconnected && !self.enrolling,
+                |ui| {
+                    field(
+                        ui,
+                        "Trusted CA certificate (.pem)",
+                        &mut self.config.certificate,
+                        "Certificate path",
+                    );
+                },
+            );
+            if self.config.enrolled_for_selected_server() {
+                label(ui, "Device ID");
+                ui.monospace(&self.config.device_id);
+            }
+        });
+    }
+
+    fn diagnostics(&self, ui: &mut egui::Ui) {
+        section_heading(
+            ui,
+            "Activity",
+            &format!("Version {VERSION}"),
+            ui.visuals().weak_text_color(),
         );
+        if self.logs.is_empty() {
+            ui.label(RichText::new("No events").weak());
+        } else {
+            if ui.button("Copy diagnostics").clicked() {
+                ui.ctx()
+                    .copy_text(self.logs.iter().cloned().collect::<Vec<_>>().join("\n"));
+            }
+            for line in &self.logs {
+                ui.label(RichText::new(line).monospace().weak());
+            }
+        }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::central_panel(ui.style()).inner_margin(WINDOW_MARGIN);
+        let content_height = egui::CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| {
+                let top = ui.next_widget_position().y;
+                self.header(ui);
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt(self.tab as u8)
+                    .min_scrolled_height(0.0)
+                    .stick_to_bottom(self.tab == Tab::Diagnostics)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match self.tab {
+                            Tab::Stream => self.stream(ui),
+                            Tab::Capture => self.capture(ui),
+                            Tab::Settings => self.settings(ui),
+                            Tab::Diagnostics => self.diagnostics(ui),
+                        }
+                        if !self.notice.is_empty() {
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(&self.notice).color(ui.visuals().warn_fg_color),
+                                );
+                                if ui.small_button("Dismiss").clicked() {
+                                    self.notice.clear();
+                                }
+                            });
+                        }
+                    });
+                scroll.inner_rect.top() - top
+                    + scroll.content_size.y
+                    + 2.0 * f32::from(WINDOW_MARGIN)
+            })
+            .inner;
+        self.fit_window_height(ui.ctx(), content_height);
+    }
+
+    fn fit_window_height(&mut self, ctx: &egui::Context, content_height: f32) {
+        let (size, monitor_height, system_sized) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                input.viewport_rect().size(),
+                viewport.monitor_size.map(|size| size.y),
+                viewport.maximized == Some(true)
+                    || viewport.fullscreen == Some(true)
+                    || viewport.minimized == Some(true),
+            )
+        });
+        if system_sized {
+            return;
+        }
+        // Leave room for window decorations and system UI on small displays.
+        let max_height = monitor_height
+            .map_or(MAX_AUTO_HEIGHT, |height| height - 80.0)
+            .clamp(MIN_HEIGHT, MAX_AUTO_HEIGHT);
+        let height = content_height.ceil().clamp(MIN_HEIGHT, max_height);
+        // Fit on content changes so idle repaints leave a user-resized window alone.
+        if self
+            .last_fit_height
+            .is_some_and(|last| (last - height).abs() < 2.0)
+        {
+            return;
+        }
+        self.last_fit_height = Some(height);
+        if (size.y - height).abs() >= 2.0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(size.x, height)));
+        }
     }
 }
 
 impl eframe::App for Gameroom {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
-        self.selected_preset = self
-            .config
-            .presets
-            .iter()
-            .find(|preset| preset.settings == self.config.settings)
-            .map(|preset| preset.name.clone())
-            .unwrap_or_else(|| "Custom settings".into());
+        self.appearance.update(ui.ctx(), self.config.theme);
         ui.ctx().request_repaint_after(Duration::from_millis(100));
-        egui::Frame::new().fill(BG).inner_margin(24).show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.header(ui);
-                    self.hero(ui);
-                    if !self.notice.is_empty() {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(49, 39, 26))
-                            .corner_radius(10)
-                            .inner_margin(12)
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(&self.notice).color(AMBER));
-                                    if ui.small_button("Dismiss").clicked() {
-                                        self.notice.clear();
-                                    }
-                                });
-                            });
-                        ui.add_space(4.0);
-                    }
-                    ui.columns(2, |columns| {
-                        self.source(&mut columns[0]);
-                        columns[0].add_space(12.0);
-                        self.server(&mut columns[0]);
-                        self.quality(&mut columns[1]);
-                        columns[1].add_space(12.0);
-                        self.presets(&mut columns[1]);
-                    });
-                    ui.add_space(14.0);
-                    self.sharing(ui);
-                    ui.add_space(14.0);
-                    egui::CollapsingHeader::new("Activity & diagnostics").show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(180.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                if self.logs.is_empty() {
-                                    ui.label(
-                                        RichText::new(
-                                            "Connection and stream events will appear here.",
-                                        )
-                                        .color(MUTED),
-                                    );
-                                }
-                                for line in &self.logs {
-                                    ui.label(
-                                        RichText::new(line).monospace().size(11.0).color(MUTED),
-                                    );
-                                }
-                            });
-                        if ui.small_button("Copy diagnostics").clicked() {
-                            ui.ctx().copy_text(
-                                self.logs.iter().cloned().collect::<Vec<_>>().join("\n"),
-                            );
-                        }
-                    });
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("SUNSHINE → GAMEROOM → YOUR FRIENDS")
-                                .size(10.0)
-                                .color(MUTED)
-                                .extra_letter_spacing(1.0),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new("Read-only viewing · WSS")
-                                    .small()
-                                    .color(MUTED),
-                            );
-                        });
-                    });
-                });
-        });
+        self.draw(ui);
         if let Some(frames) = &mut self.smoke_frames {
             *frames += 1;
             if *frames == 10 {
@@ -905,54 +1054,175 @@ impl eframe::App for Gameroom {
 }
 
 fn label(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        RichText::new(text)
-            .size(10.0)
-            .color(MUTED)
-            .strong()
-            .extra_letter_spacing(0.7),
-    );
+    ui.label(RichText::new(text).size(12.0).weak());
 }
+
 fn field(ui: &mut egui::Ui, title: &str, value: &mut String, hint: &str) {
     label(ui, title);
     ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
-            .desired_width(f32::INFINITY),
+            .desired_width(300.0),
     );
 }
-fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.10))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.35)))
-        .corner_radius(20)
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.0).color(color).strong());
+
+fn section_heading(ui: &mut egui::Ui, title: &str, status: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.heading(title);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(status).color(color).strong());
         });
+    });
 }
-fn card(
-    ui: &mut egui::Ui,
-    number: &str,
-    title: &str,
-    subtitle: &str,
-    body: impl FnOnce(&mut egui::Ui),
-) {
-    egui::Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(15)
-        .inner_margin(20)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                if !number.is_empty() {
-                    ui.label(RichText::new(number).size(11.0).color(ACCENT).strong());
-                }
-                ui.label(RichText::new(title).size(18.0).strong());
-            });
-            ui.label(RichText::new(subtitle).size(12.0).color(MUTED));
-            ui.add_space(5.0);
-            body(ui);
-        });
+
+fn codec_name(codec: &str) -> &str {
+    match codec {
+        "av1" => "AV1",
+        "hevc" => "HEVC",
+        "h264" => "H.264",
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client() -> (Gameroom, Sender<Event>) {
+        let (commands, _) = std::sync::mpsc::channel();
+        let (events, receive) = std::sync::mpsc::channel();
+        (
+            Gameroom::with_channels(Config::default(), commands, receive),
+            events,
+        )
+    }
+
+    #[test]
+    fn generate_password_updates_and_syncs_settings_without_revealing_it() {
+        let (commands, receive_commands) = std::sync::mpsc::channel();
+        let (_events, receive_events) = std::sync::mpsc::channel();
+        let mut client = Gameroom::with_channels(Config::default(), commands, receive_events);
+        client.generate_password();
+        assert_eq!(client.config.stream_password.len(), 32);
+        assert!(!client.show_stream_password);
+        assert!(client.notice.is_empty());
+        let Command::Sync(config) = receive_commands.try_recv().unwrap() else {
+            panic!("Generated password must be saved and synced");
+        };
+        assert_eq!(config.stream_password, client.config.stream_password);
+    }
+
+    #[test]
+    fn successful_pairing_replaces_pin_instructions_without_connecting_the_relay() {
+        let (mut client, events) = client();
+        events.send(Event::Pin("1234".into())).unwrap();
+        client.poll();
+        assert!(client.notice.contains("1234"));
+        events
+            .send(Event::Status("Sunshine paired".into()))
+            .unwrap();
+        events
+            .send(Event::Paired(client.config.settings.host.clone()))
+            .unwrap();
+        client.poll();
+        assert!(client.notice.is_empty());
+        assert_eq!(
+            client.paired_host.as_deref(),
+            Some(client.config.settings.host.as_str())
+        );
+        assert!(!client.connected);
+    }
+
+    #[test]
+    fn recognizing_saved_pairing_keeps_enrollment_errors_visible() {
+        let (mut client, events) = client();
+        client.notice = "Registration: Enrollment failed".into();
+        events
+            .send(Event::Paired(client.config.settings.host.clone()))
+            .unwrap();
+        client.poll();
+        assert_eq!(client.notice, "Registration: Enrollment failed");
+    }
+
+    #[test]
+    fn pairing_completion_for_another_host_does_not_clear_current_notices() {
+        let (mut client, events) = client();
+        client.notice = "Current host needs attention".into();
+        events.send(Event::Paired("other-host".into())).unwrap();
+        client.poll();
+        assert_eq!(client.notice, "Current host needs attention");
+        assert_ne!(
+            client.paired_host.as_deref(),
+            Some(client.config.settings.host.as_str())
+        );
+    }
+
+    #[test]
+    fn editing_capture_does_not_replace_active_settings_or_clear_the_link() {
+        let (mut client, events) = client();
+        let active = client.config.settings.clone();
+        events.send(Event::Config(client.config.clone())).unwrap();
+        events
+            .send(Event::State(serde_json::json!({
+                "status": "live",
+                "watch_url": "https://example.test/r/demo",
+            })))
+            .unwrap();
+        client.poll();
+        client.config.settings.fps = 60;
+        events
+            .send(Event::State(serde_json::json!({"status": "connected"})))
+            .unwrap();
+        client.poll();
+        assert!(client.live);
+        assert_eq!(client.active_settings, Some(active));
+        assert_eq!(client.config.settings.fps, 60);
+        assert_eq!(client.watch_url, "https://example.test/r/demo");
+    }
+
+    #[test]
+    fn window_fits_tab_and_form_changes_without_reasserting_height_on_redraw() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (mut client, _) = client();
+        let frame = |size: Vec2, maximized| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            viewport.monitor_size = Some(Vec2::new(900.0, 620.0));
+            viewport.maximized = Some(maximized);
+            input
+        };
+        let requested_size = |client: &mut Gameroom, input| {
+            let mut output = ctx.run_ui(input, |ui| client.draw(ui));
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    egui::ViewportCommand::InnerSize(size) => Some(*size),
+                    _ => None,
+                })
+        };
+        let size = Vec2::new(740.0, 700.0);
+        let stream = requested_size(&mut client, frame(size, false)).unwrap();
+        assert_eq!(stream.x, size.x);
+        assert!(stream.y < 540.0);
+        assert!(requested_size(&mut client, frame(size, false)).is_none());
+
+        client.password_draft = Some(String::new());
+        let password = requested_size(&mut client, frame(stream, false)).unwrap();
+        assert!(password.y > stream.y);
+
+        client.tab = Tab::Diagnostics;
+        assert!(requested_size(&mut client, frame(password, true)).is_none());
+        let diagnostics = requested_size(&mut client, frame(password, false)).unwrap();
+        assert!(diagnostics.y < stream.y);
+
+        client.logs.extend((0..120).map(|i| format!("Event {i}")));
+        let capped = requested_size(&mut client, frame(diagnostics, false)).unwrap();
+        assert_eq!(capped.y, 540.0);
+    }
 }

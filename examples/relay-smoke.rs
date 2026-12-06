@@ -95,6 +95,18 @@ fn prepare_pairing(host: &str) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    let host = std::env::var("SMOKE_HOST").context("Set SMOKE_HOST to the paired Sunshine host")?;
+    ensure!(
+        !host.trim().is_empty(),
+        "Set SMOKE_HOST to the paired Sunshine host"
+    );
+    let input = configured_path("GAMEROOM_SMOKE_INPUT", "build/smoke");
+    let enrollment_token = fs::read_to_string(input.join("enrollment-token"))
+        .context("Place a fresh presenter enrollment token in the smoke input directory")?;
+    ensure!(
+        !enrollment_token.trim().is_empty(),
+        "The smoke enrollment token is empty"
+    );
     let output = configured_path("GAMEROOM_SMOKE_OUTPUT", "build/browser");
     fs::create_dir_all(&output)?;
     for file in [
@@ -111,12 +123,13 @@ fn main() -> Result<()> {
     let mut config = Config::default();
     config.server =
         std::env::var("SMOKE_SERVER").unwrap_or_else(|_| "https://localhost:18443".into());
-    config.certificate = configured_path("GAMEROOM_SMOKE_CA", "data/tls/localhost.crt")
-        .to_string_lossy()
-        .into_owned();
+    let certificate = input.join("server-ca.pem");
+    if certificate.is_file() {
+        config.certificate = certificate.to_string_lossy().into_owned();
+    }
     config.device_name = "Rust relay integration smoke".into();
     config.settings = Settings {
-        host: std::env::var("SMOKE_HOST").unwrap_or_else(|_| "10.2.3.4".into()),
+        host,
         width: 3840,
         height: 2160,
         fps: 120,
@@ -126,29 +139,12 @@ fn main() -> Result<()> {
     };
     config.save_settings = true;
     prepare_pairing(&config.settings.host)?;
-    let bootstrap = fs::read_to_string(configured_path(
-        "GAMEROOM_SMOKE_BOOTSTRAP",
-        "data/control/bootstrap.env",
-    ))
-    .context("Start the updated server first")?;
-    let admin_token = bootstrap
-        .lines()
-        .find_map(|line| line.strip_prefix("ADMIN_TOKEN="))
-        .context("No admin token for this operator-only integration check")?
-        .to_string();
-    let enrollment_token = tokio::runtime::Runtime::new()?.block_on(async {
-        let response = config.http()?.post(format!("{}/api/admin/enrollments", config.server.trim_end_matches('/')))
-            .bearer_auth(admin_token).header("X-Gameroom-Admin", "1")
-            .json(&serde_json::json!({"name": config.device_name})).send().await?
-            .error_for_status()?.json::<serde_json::Value>().await?;
-        Ok::<String, anyhow::Error>(response["enrollment_token"].as_str().context("No generated enrollment token")?.to_string())
-    })?;
     let deadline = Instant::now() + Duration::from_secs(150);
     let (commands, events) = worker::spawn();
     let session = Session(commands.clone());
     commands.send(Command::Enroll {
         config: config.clone(),
-        enrollment_token,
+        enrollment_token: enrollment_token.trim().into(),
     })?;
     loop {
         let event = next(&events, deadline)?;

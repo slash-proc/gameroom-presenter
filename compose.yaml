@@ -1,4 +1,4 @@
-name: gameroom-client
+name: gameroom-presenter
 
 x-linux: &linux
   image: gameroom-linux-builder:local
@@ -24,15 +24,24 @@ services:
     <<: *linux
     profiles: [test]
     network_mode: host
+    volumes:
+      - .:/workspace
+      - type: bind
+        source: ${GAMEROOM_SMOKE_INPUT_DIR:-./build/smoke}
+        target: /smoke-input
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GAMEROOM_SMOKE_OUTPUT_DIR:-./build/browser}
+        target: /workspace/build/browser
     environment:
       GAMEROOM_DATA: /workspace/build/relay-smoke-data
       GAMESTREAM_CLIENT: /workspace/build/native-linux/gamestream-client
       SMOKE_SERVER: ${SMOKE_SERVER:-https://localhost:18443}
-      SMOKE_HOST: ${SMOKE_HOST:-10.2.3.4}
-      GAMEROOM_SMOKE_OUTPUT: ${GAMEROOM_SMOKE_OUTPUT:-/workspace/build/browser}
-      GAMEROOM_SMOKE_PAIRING: ${GAMEROOM_SMOKE_PAIRING:-/workspace/data/pairing}
-      GAMEROOM_SMOKE_BOOTSTRAP: ${GAMEROOM_SMOKE_BOOTSTRAP:-/workspace/data/control/bootstrap.env}
-      GAMEROOM_SMOKE_CA: ${GAMEROOM_SMOKE_CA:-/workspace/data/tls/localhost.crt}
+      SMOKE_HOST: ${SMOKE_HOST:-}
+      GAMEROOM_SMOKE_INPUT: /smoke-input
+      GAMEROOM_SMOKE_PAIRING: /workspace/data/pairing
     command: ["cargo", "run", "--locked", "--release", "--example", "relay-smoke"]
 
   windows-build:
@@ -56,7 +65,7 @@ services:
       - .:/workspace
 
   tooling:
-    image: gameroom-client-tooling:local
+    image: gameroom-presenter-tooling:local
     build:
       context: .
       target: tooling

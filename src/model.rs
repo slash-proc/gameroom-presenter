@@ -47,19 +47,46 @@ impl Settings {
     }
 }
 
+/// A 32-character URL-safe password with 192 bits of random entropy.
+pub fn generate_stream_password() -> anyhow::Result<String> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut random = [0u8; 32];
+    openssl::rand::rand_bytes(&mut random)?;
+    // Each six-bit value is equally likely; 256 is a multiple of 64.
+    Ok(random
+        .iter()
+        .map(|byte| ALPHABET[(byte & 63) as usize] as char)
+        .collect())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Preset {
     pub name: String,
     pub settings: Settings,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    #[serde(rename = "classic", alias = "zelda")]
+    Zelda,
+    Dark,
+    Light,
+    #[serde(other)]
+    Theater,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub theme: Theme,
     pub server: String,
     pub certificate: String,
     pub device_id: String,
     pub device_token: String,
+    pub enrollment_origin: Option<String>,
     pub device_name: String,
     pub settings: Settings,
     pub save_settings: bool,
@@ -70,10 +97,12 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            theme: Theme::default(),
             server: "https://localhost:18443".into(),
             certificate: String::new(),
             device_id: String::new(),
             device_token: String::new(),
+            enrollment_origin: None,
             device_name: "My PC".into(),
             settings: Settings::default(),
             save_settings: false,
@@ -118,21 +147,32 @@ fn migrate_directory(new: PathBuf, old: PathBuf) -> PathBuf {
         if std::fs::rename(&old, &new).is_err() {
             return old;
         }
-        // Older local launchers continue to find the same data after migration.
-        #[cfg(unix)]
-        {
-            let target = std::fs::canonicalize(&new).unwrap_or_else(|_| new.clone());
-            let _ = std::os::unix::fs::symlink(target, &old);
-        }
     }
     new
 }
 impl Config {
-    pub fn load() -> Self {
-        std::fs::read(directory().join("client.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    fn read(path: &std::path::Path) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Cannot read {}", path.display()));
+            }
+        };
+        let mut config: Self = serde_json::from_slice(&bytes)
+            .with_context(|| format!("Invalid profile at {}", path.display()))?;
+        // Existing profiles stored the URL and credential side by side.
+        if config.enrollment_origin.is_none() && !config.device_token.is_empty() {
+            config.enrollment_origin = Some(crate::connection::server_origin(&config.server)?);
+        }
+        Ok(config)
+    }
+
+    pub fn load() -> anyhow::Result<Self> {
+        Self::read(&directory().join("client.json"))
     }
     pub fn save(&self) -> anyhow::Result<()> {
         let _lock = CONFIG_WRITE
@@ -144,21 +184,30 @@ impl Config {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(directory(), std::fs::Permissions::from_mode(0o700))?;
         }
-        let temporary = directory().join("client.json.new");
+        let target = directory().join("client.json");
+        // Preserve unreadable or damaged profiles so the user can recover them.
+        Self::read(&target)?;
+        let temporary = target.with_extension(format!("{}.new", uuid::Uuid::new_v4()));
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
         use std::io::Write;
-        let mut file = options.open(&temporary)?;
-        file.write_all(&serde_json::to_vec_pretty(self)?)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(temporary, directory().join("client.json"))?;
-        Ok(())
+        let result = (|| {
+            let mut file = options.open(&temporary)?;
+            file.write_all(&serde_json::to_vec_pretty(self)?)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, target)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(temporary);
+        }
+        result
     }
     pub fn tls(&self) -> anyhow::Result<native_tls::TlsConnector> {
         let mut builder = native_tls::TlsConnector::builder();
@@ -172,7 +221,8 @@ impl Config {
     pub fn http(&self) -> anyhow::Result<reqwest::Client> {
         let mut builder = reqwest::Client::builder()
             .tls_backend_native()
-            .timeout(std::time::Duration::from_secs(30));
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none());
         if !self.certificate.trim().is_empty() {
             builder = builder.add_root_certificate(reqwest::Certificate::from_pem(
                 &std::fs::read(&self.certificate)?,
@@ -180,15 +230,10 @@ impl Config {
         }
         Ok(builder.build()?)
     }
-    pub fn ws_url(&self, path: &str) -> anyhow::Result<String> {
-        let mut url = url::Url::parse(&self.server)?;
-        anyhow::ensure!(url.scheme() == "https", "Use an https:// server URL");
-        url.set_scheme("wss")
-            .map_err(|_| anyhow::anyhow!("Invalid server URL"))?;
-        url.set_path(path);
-        url.set_query(None);
-        url.set_fragment(None);
-        Ok(url.into())
+    pub fn enrolled_for_selected_server(&self) -> bool {
+        !self.device_token.is_empty()
+            && crate::connection::server_origin(&self.server)
+                .is_ok_and(|origin| self.enrollment_origin.as_deref() == Some(origin.as_str()))
     }
 }
 
@@ -196,14 +241,49 @@ impl Config {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_profile_binds_credentials_and_invalid_profile_is_reported() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("build/tmp")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("client.json");
+        std::fs::write(
+            &path,
+            br#"{"server":"https://watch.example.com:443/","device_token":"test"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Config::read(&path).unwrap().enrollment_origin.as_deref(),
+            Some("https://watch.example.com")
+        );
+        std::fs::write(&path, b"incomplete profile").unwrap();
+        assert!(Config::read(&path).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn generated_passwords_are_long_url_safe_and_fresh() {
+        let first = generate_stream_password().unwrap();
+        let second = generate_stream_password().unwrap();
+        assert_eq!(first.len(), 32);
+        assert_eq!(second.len(), 32);
+        assert!(
+            first
+                .bytes()
+                .chain(second.bytes())
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        );
+        assert_ne!(first, second);
+    }
+
+    #[test]
     fn defaults_and_limits() {
         Settings::default().validate().unwrap();
         let mut s = Settings::default();
         s.fps = 0;
         assert!(s.validate().is_err());
         assert_eq!(
-            Config::default().ws_url("/control").unwrap(),
-            "wss://localhost:18443/control"
+            crate::connection::server_origin(&Config::default().server).unwrap(),
+            "https://localhost:18443"
         );
     }
 

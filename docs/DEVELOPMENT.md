@@ -15,6 +15,12 @@ Moonlight relay, vendored dependencies, and packaging scripts. Moonlight, ENet,
 and nanors are under `third_party/`; no submodule checkout or sibling source
 repository is required.
 
+Rust owns the GUI, persisted profile, server connection, and capture lifecycle.
+`src/connection.rs` binds the enrolled credentials and TLS settings to one
+server origin for the worker. `native/` adapts Moonlight's C callbacks to the
+media wire format across a subprocess boundary. `third_party/` holds upstream
+sources and `scripts/` holds package and development commands.
+
 The server owns the player and WASM processing core. The presenter follows its
 [media protocol](https://github.com/slash-proc/gameroom-server/blob/main/PROTOCOL.md)
 and [control API](https://github.com/slash-proc/gameroom-server/blob/main/server/README.md).
@@ -27,7 +33,7 @@ and `dependencies.json`.
 docker compose --profile desktop run --build --rm linux-build
 ```
 
-This compiles the native relay and Rust GUI, runs library tests and the
+This compiles the native relay and Rust GUI, runs library and GUI state tests and the
 configuration smoke check, and creates `build/Gameroom-Linux-x64.tar.gz`.
 
 The package contains `Gameroom`, the `gameroom` launcher, the native capture
@@ -98,20 +104,23 @@ deploy servers.
 
 ## Capture integration check
 
-`examples/relay-smoke.rs` exercises the GUI's worker against an already paired
-Sunshine host and a separately running server. It takes explicit runtime paths:
+`examples/relay-smoke.rs` exercises the presenter worker against an already
+paired Sunshine host and a separately running server. Run from this repository
+after building the Linux capture helper.
 
-| Environment | Default | Purpose |
-| --- | --- | --- |
-| `SMOKE_SERVER` | `https://localhost:18443` | Server HTTPS origin |
-| `SMOKE_HOST` | `10.2.3.4` | Paired Sunshine host |
-| `GAMEROOM_SMOKE_OUTPUT` | `build/browser` | Shared browser-test output |
-| `GAMEROOM_SMOKE_PAIRING` | `data/pairing` | Existing pairing identity |
-| `GAMEROOM_SMOKE_BOOTSTRAP` | `data/control/bootstrap.env` | Operator admin-token file for issuing an invitation |
-| `GAMEROOM_SMOKE_CA` | `data/tls/localhost.crt` | Trusted server certificate |
+1. Put the existing Sunshine pairing files in `data/pairing/`.
+2. Use the server's admin page to create a fresh one-use invitation. Save it as
+   `build/smoke/enrollment-token` in a private directory. For a self-signed
+   server, put its public certificate in `build/smoke/server-ca.pem`.
+3. Use a disposable presenter profile through the existing Compose service:
 
-Set `GAMEROOM_DATA` to a disposable directory under `build/` when running the
-example. It does not use the GUI's normal profile. Supply the pairing identity,
-admin token (for issuing an invitation in this operator-only check), and CA file
-through the paths above. The optional parent workspace
-integration harness supplies these mounts and coordinates the browser check.
+```sh
+SMOKE_HOST=your-sunshine-host docker compose --profile test run --rm native-smoke
+```
+
+`SMOKE_SERVER` defaults to `https://localhost:18443`. Set
+`GAMEROOM_SMOKE_INPUT_DIR` to use a different input directory. The test writes
+its results to `build/browser/`. To coordinate the quality-change and stop
+checks with the server's `tests/browser-room.py`, set
+`GAMEROOM_SMOKE_OUTPUT_DIR` to the server checkout's `build/browser/` directory.
+The host runs the two existing Compose services separately.
