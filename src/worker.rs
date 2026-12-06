@@ -11,10 +11,11 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot},
     task::JoinHandle,
+    time::Instant,
 };
 use tokio_tungstenite::{
     connect_async_tls_with_config,
-    tungstenite::{Message, client::IntoClientRequest},
+    tungstenite::{Error as WebSocketError, Message, client::IntoClientRequest},
 };
 
 #[derive(Clone, Debug)]
@@ -112,6 +113,21 @@ async fn send(socket: &mut Socket, value: Value) -> Result<()> {
     Ok(())
 }
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+const RECONNECT_ATTEMPTS: u8 = 3;
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+
+fn credentials_rejected(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<WebSocketError>(),
+        Some(WebSocketError::Http(response)) if matches!(response.status().as_u16(), 401 | 403)
+    )
+}
+
+fn connection_failed(events: &stdmpsc::Sender<Event>, message: String) {
+    emit(events, Event::Log(format!("Server: {message}")));
+    emit(events, Event::Connection(ConnectionState::Disconnected));
+}
 
 async fn connect(session: &ServerSession, path: &str) -> Result<Socket> {
     let mut request = session.ws_url(path)?.as_str().into_client_request()?;
@@ -148,7 +164,9 @@ async fn run(
     let mut socket: Option<Socket> = None;
     let mut session: Option<ServerSession> = None;
     let mut stream = None;
-    let mut reconnect = tokio::time::interval(Duration::from_secs(3));
+    let mut reconnect = tokio::time::interval(RECONNECT_DELAY);
+    let mut retries_left = 0;
+    let mut connected_at = None;
     let mut pairing: Option<JoinHandle<()>> = None;
     let (finished_tx, mut finished_rx) = mpsc::unbounded_channel::<Finished>();
     loop {
@@ -170,15 +188,23 @@ async fn run(
                         stop(&mut stream).await;
                         close_control(&mut socket).await;
                         config = next_config;
+                        connected_at = None;
+                        retries_left = RECONNECT_ATTEMPTS;
                         emit(&events, Event::Connection(ConnectionState::Connecting));
                         match open_control(&config, &next_session).await {
                             Ok(ws) => {
                                 socket = Some(ws);
+                                connected_at = Some(Instant::now());
                                 emit(&events, Event::Connection(ConnectionState::Connected));
                             }
-                            Err(error) => {
+                            Err(error) if credentials_rejected(&error) => {
+                                session = None;
+                                connection_failed(&events, "Credentials rejected. Enter a new token.".into());
+                                continue;
+                            }
+                            Err(_) => {
+                                reconnect.reset();
                                 emit(&events, Event::Connection(ConnectionState::Reconnecting));
-                                emit(&events, Event::Log(format!("Server: {error:#}")));
                             }
                         }
                         session = Some(next_session);
@@ -200,7 +226,6 @@ async fn run(
                                     emit(&events, Event::Log(format!("Server: {error:#}")));
                                     close_control(&mut socket).await;
                                     stop(&mut stream).await;
-                                    emit(&events, Event::Connection(ConnectionState::Reconnecting));
                                 }
                             }
                         }
@@ -311,14 +336,12 @@ async fn run(
                             if !matches!(tokio::time::timeout(SEND_TIMEOUT, ws.flush()).await, Ok(Ok(()))) {
                                 socket = None;
                                 stop(&mut stream).await;
-                                emit(&events, Event::Connection(ConnectionState::Reconnecting));
                             }
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                         socket = None;
                         stop(&mut stream).await;
-                        emit(&events, Event::Connection(ConnectionState::Reconnecting));
                     }
                     _=>{}
                 }
@@ -330,11 +353,40 @@ async fn run(
             }
             _=reconnect.tick(),if session.is_some() && socket.is_none()=>{
                 if let Some(active) = &session {
+                    retries_left -= 1;
                     match open_control(&config, active).await {
-                        Ok(ws) => { socket = Some(ws); emit(&events, Event::Connection(ConnectionState::Connected)); }
-                        Err(error) => emit(&events, Event::Log(format!("Reconnect: {error:#}"))),
+                        Ok(ws) => {
+                            socket = Some(ws);
+                            connected_at = Some(Instant::now());
+                            emit(&events, Event::Connection(ConnectionState::Connected));
+                        }
+                        Err(error) if credentials_rejected(&error) => {
+                            session = None;
+                            connection_failed(&events, "Credentials rejected. Enter a new token.".into());
+                        }
+                        Err(error) if retries_left == 0 => {
+                            session = None;
+                            connection_failed(&events, format!("Connection failed. {error:#}"));
+                        }
+                        Err(_) => reconnect.reset(),
                     }
                 }
+            }
+        }
+        if socket.is_none()
+            && let Some(since) = connected_at.take()
+            && session.is_some()
+        {
+            // A short-lived connection still counts against the retry limit.
+            if since.elapsed() >= STABLE_CONNECTION {
+                retries_left = RECONNECT_ATTEMPTS;
+            }
+            if retries_left == 0 {
+                session = None;
+                connection_failed(&events, "Connection lost. Select Connect to retry.".into());
+            } else {
+                reconnect.reset();
+                emit(&events, Event::Connection(ConnectionState::Reconnecting));
             }
         }
     }
@@ -353,6 +405,61 @@ async fn open_control(config: &Config, session: &ServerSession) -> Result<Socket
 async fn close_control(socket: &mut Option<Socket>) {
     if let Some(mut current) = socket.take() {
         let _ = tokio::time::timeout(SEND_TIMEOUT, current.close(None)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn relay_stops_retrying_an_unreachable_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("https://{}", listener.local_addr().unwrap());
+        let config = Config {
+            enrollment_origin: Some(server.clone()),
+            device_id: "presenter".into(),
+            device_token: "test-device-token".into(),
+            server,
+            ..Config::default()
+        };
+        let (commands, rx) = mpsc::unbounded_channel();
+        let (events, received) = stdmpsc::channel();
+        let worker = tokio::spawn(run(rx, events, false));
+        commands.send(Command::Connect(config)).unwrap();
+        // Close each TCP connection to force a fast TLS failure.
+        for _ in 0..=RECONNECT_ATTEMPTS {
+            let (socket, _) = tokio::time::timeout(RECONNECT_DELAY * 2, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(socket);
+        }
+        assert!(
+            tokio::time::timeout(RECONNECT_DELAY * 2, listener.accept())
+                .await
+                .is_err()
+        );
+        drop(commands);
+        worker.await.unwrap();
+        let events: Vec<_> = received.try_iter().collect();
+        let connections: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Connection(state) => Some(*state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            connections,
+            [
+                ConnectionState::Connecting,
+                ConnectionState::Reconnecting,
+                ConnectionState::Disconnected,
+            ]
+        );
+        let errors = events.iter().filter(|event| matches!(event, Event::Log(_)));
+        assert_eq!(errors.count(), 1);
     }
 }
 

@@ -16,6 +16,8 @@ mod theme;
 const MIN_HEIGHT: f32 = 190.0;
 const WINDOW_MARGIN: i8 = 22;
 const MAX_AUTO_HEIGHT: f32 = 680.0;
+const WINDOW_RESIZE_SECONDS: f32 = 0.14;
+const WINDOW_RESIZE_INTERVAL: Duration = Duration::from_millis(15);
 const VERSION: &str = match option_env!("GAMEROOM_VERSION") {
     Some(version) if !version.is_empty() => version,
     _ => env!("CARGO_PKG_VERSION"),
@@ -106,6 +108,7 @@ struct Gameroom {
     events: Receiver<Event>,
     tab: Tab,
     last_fit_height: Option<f32>,
+    next_resize_at: Option<f64>,
     connected: bool,
     connection_state: ConnectionState,
     live: bool,
@@ -117,9 +120,10 @@ struct Gameroom {
     paired_host: Option<String>,
     show_stream_password: bool,
     password_draft: Option<String>,
-    copy_feedback: Option<(&'static str, f64)>,
+    stream_feedback: Option<(&'static str, f64)>,
     enrollment_token: String,
     enrolling: bool,
+    sync_after_enrollment: bool,
     preset_name: String,
     app_id: String,
     logs: VecDeque<String>,
@@ -158,6 +162,7 @@ impl Gameroom {
             events,
             tab: Tab::Stream,
             last_fit_height: None,
+            next_resize_at: None,
             connected: false,
             connection_state: ConnectionState::Disconnected,
             live: false,
@@ -169,9 +174,10 @@ impl Gameroom {
             paired_host: None,
             show_stream_password: false,
             password_draft: None,
-            copy_feedback: None,
+            stream_feedback: None,
             enrollment_token: String::new(),
             enrolling: false,
+            sync_after_enrollment: false,
             preset_name: String::new(),
             app_id,
             logs: VecDeque::new(),
@@ -182,19 +188,32 @@ impl Gameroom {
         }
     }
 
-    fn send(&mut self, command: Command) {
+    fn send(&mut self, command: Command) -> bool {
         if self.commands.send(command).is_err() {
             self.notice = "The background worker has stopped. Restart Gameroom.".into();
+            return false;
+        }
+        true
+    }
+
+    fn connect(&mut self) {
+        if self.send(Command::Connect(self.config.clone())) {
+            self.connection_state = ConnectionState::Connecting;
         }
     }
 
-    fn generate_password(&mut self) {
+    fn generate_password(&mut self) -> bool {
         match generate_stream_password() {
             Ok(password) => {
+                self.password_draft = Some(password.clone());
                 self.config.stream_password = password;
                 self.sync();
+                true
             }
-            Err(error) => self.notice = format!("Could not generate a secure password: {error}"),
+            Err(error) => {
+                self.notice = format!("Could not generate a secure password: {error}");
+                false
+            }
         }
     }
 
@@ -234,20 +253,35 @@ impl Gameroom {
     }
 
     fn sync(&mut self) {
-        self.send(Command::Sync(self.config.clone()));
+        if self.enrolling {
+            self.sync_after_enrollment = true;
+        } else {
+            self.send(Command::Sync(self.config.clone()));
+        }
+    }
+
+    fn finish_enrollment(&mut self) {
+        self.enrolling = false;
+        if std::mem::take(&mut self.sync_after_enrollment) {
+            self.sync();
+        }
     }
 
     fn poll(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
+                Event::Config(config) if self.enrolling => {
+                    // Keep edits made while the worker was redeeming the token.
+                    self.config.device_id = config.device_id;
+                    self.config.device_token = config.device_token;
+                    self.config.enrollment_origin = config.enrollment_origin;
+                    self.enrollment_token.clear();
+                    self.finish_enrollment();
+                    self.connect();
+                }
                 Event::Config(mut config) => {
                     config.theme = self.config.theme;
-                    if self.enrolling {
-                        self.enrolling = false;
-                        self.enrollment_token.clear();
-                    } else {
-                        self.active_settings = Some(config.settings.clone());
-                    }
+                    self.active_settings = Some(config.settings.clone());
                     self.app_id = config
                         .settings
                         .app_id
@@ -275,7 +309,7 @@ impl Gameroom {
                 },
                 Event::Log(message) => {
                     if message.starts_with("Registration:") {
-                        self.enrolling = false;
+                        self.finish_enrollment();
                     }
                     if [
                         "Registration:",
@@ -359,7 +393,7 @@ impl Gameroom {
                 self.busy = false;
                 self.active_settings = None;
                 self.watch_url.clear();
-                self.copy_feedback = None;
+                self.stream_feedback = None;
             }
             _ => {}
         }
@@ -485,7 +519,7 @@ impl Gameroom {
         ui.horizontal_wrapped(|ui| {
             ui.label("Stream password");
             ui.label(RichText::new(if set { "Set" } else { "Not set" }).weak());
-            if self.live && set && ui.button("Copy password").clicked() {
+            if set && ui.button("Copy password").clicked() {
                 self.copy(ui, self.config.stream_password.clone(), "Password copied.");
             }
             if self.password_draft.is_none()
@@ -495,7 +529,7 @@ impl Gameroom {
             {
                 self.password_draft = Some(String::new());
             }
-            if let Some((message, until)) = self.copy_feedback
+            if let Some((message, until)) = self.stream_feedback
                 && ui.input(|input| input.time) < until
             {
                 ui.label(RichText::new(message).weak());
@@ -506,7 +540,7 @@ impl Gameroom {
         };
         let mut save = false;
         let mut generate = false;
-        let mut cancel = false;
+        let mut close = false;
         ui.horizontal_wrapped(|ui| {
             let response = ui.add(
                 egui::TextEdit::singleline(draft)
@@ -514,12 +548,14 @@ impl Gameroom {
                     .hint_text("New password")
                     .desired_width(200.0),
             );
+            let saved = draft == &self.config.stream_password && !draft.is_empty();
+            let valid = (1..=256).contains(&draft.len());
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             save = ui
-                .add_enabled((1..=256).contains(&draft.len()), egui::Button::new("Save"))
+                .add_enabled(valid && !saved, egui::Button::new("Save"))
                 .clicked()
-                || ((1..=256).contains(&draft.len())
-                    && response.lost_focus()
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                || (valid && !saved && enter);
             if ui
                 .button(if self.show_stream_password {
                     "Hide"
@@ -531,7 +567,7 @@ impl Gameroom {
                 self.show_stream_password = !self.show_stream_password;
             }
             generate = ui.button("Generate").clicked();
-            cancel = ui.button("Cancel").clicked();
+            close = ui.button(if saved { "Done" } else { "Cancel" }).clicked() || (saved && enter);
         });
         if self.live {
             ui.label(RichText::new("Changing the password reconnects viewers.").weak());
@@ -540,10 +576,11 @@ impl Gameroom {
             self.config.stream_password = std::mem::take(draft);
             self.sync();
         }
-        if generate {
-            self.generate_password();
+        if generate && self.generate_password() {
+            self.stream_feedback =
+                Some(("Password generated.", ui.input(|input| input.time) + 2.5));
         }
-        if save || generate || cancel {
+        if save || close {
             self.password_draft = None;
             self.show_stream_password = false;
         }
@@ -551,7 +588,7 @@ impl Gameroom {
 
     fn copy(&mut self, ui: &egui::Ui, value: String, feedback: &'static str) {
         ui.ctx().copy_text(value);
-        self.copy_feedback = Some((feedback, ui.input(|input| input.time) + 2.5));
+        self.stream_feedback = Some((feedback, ui.input(|input| input.time) + 2.5));
     }
 
     fn preset_for(&self, settings: &Settings) -> &str {
@@ -795,79 +832,61 @@ impl Gameroom {
             ConnectionState::Disconnected => ("Not enrolled", ui.visuals().warn_fg_color),
         };
         section_heading(ui, "Relay", status, color);
-        ui.horizontal_wrapped(|ui| {
-            let address_width = (ui.available_width() * 0.46).clamp(210.0, 340.0);
-            ui.vertical(|ui| {
-                label(ui, "Server URL");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.config.server)
-                        .desired_width(address_width)
-                        .interactive(disconnected && !self.enrolling),
-                );
-            });
-            ui.vertical(|ui| {
-                label(ui, "Device name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.config.device_name)
-                        .desired_width(170.0)
-                        .interactive(disconnected && !self.enrolling),
-                );
-            });
-            ui.vertical(|ui| {
-                ui.add_space(24.0);
-                if !disconnected {
-                    if ui.button("Disconnect").clicked() {
-                        self.send(Command::Disconnect);
-                        self.connected = false;
-                        self.live = false;
-                        self.busy = false;
-                        self.active_settings = None;
-                        self.watch_url.clear();
-                    }
-                } else if enrolled && ui.add(self.appearance.primary("Connect")).clicked() {
-                    self.notice.clear();
-                    self.connection_state = ConnectionState::Connecting;
-                    self.send(Command::Connect(self.config.clone()));
-                }
-            });
+        let editable = disconnected && !self.enrolling;
+        ui.columns_const(|[name, token]| {
+            label(name, "Name");
+            name.add(
+                egui::TextEdit::singleline(&mut self.config.device_name)
+                    .desired_width(f32::INFINITY)
+                    .interactive(editable),
+            );
+            label(token, "Token");
+            token.add(
+                egui::TextEdit::singleline(&mut self.enrollment_token)
+                    .password(true)
+                    .hint_text("Paste token")
+                    .desired_width(f32::INFINITY)
+                    .interactive(editable),
+            );
         });
-        if disconnected && !self.config.enrolled_for_selected_server() {
-            ui.horizontal_wrapped(|ui| {
-                ui.vertical(|ui| {
-                    label(ui, "Enrollment token");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.enrollment_token)
-                            .password(true)
-                            .hint_text("Paste token")
-                            .desired_width(250.0)
-                            .interactive(!self.enrolling),
-                    );
-                });
-                ui.vertical(|ui| {
-                    ui.add_space(24.0);
-                    if ui
-                        .add_enabled(
-                            !self.enrolling && !self.enrollment_token.trim().is_empty(),
-                            self.appearance.primary("Enroll device"),
-                        )
-                        .clicked()
-                    {
-                        self.notice.clear();
-                        self.enrolling = self
-                            .commands
-                            .send(Command::Enroll {
-                                config: self.config.clone(),
-                                enrollment_token: self.enrollment_token.trim().into(),
-                            })
-                            .is_ok();
-                        if !self.enrolling {
-                            self.notice =
-                                "The background worker has stopped. Restart Gameroom.".into();
-                        }
-                    }
-                });
-            });
-        }
+        label(ui, "Server URL");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.config.server)
+                .desired_width(f32::INFINITY)
+                .interactive(editable),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if !disconnected {
+                if ui.button("Disconnect").clicked() {
+                    self.send(Command::Disconnect);
+                    self.connected = false;
+                    self.live = false;
+                    self.busy = false;
+                    self.active_settings = None;
+                    self.watch_url.clear();
+                }
+                return;
+            }
+            let enrollment_token = self.enrollment_token.trim();
+            let has_token = !enrollment_token.is_empty();
+            if ui
+                .add_enabled(
+                    editable && (enrolled || has_token),
+                    self.appearance.primary("Connect"),
+                )
+                .clicked()
+            {
+                self.notice.clear();
+                if has_token {
+                    self.enrolling = self.send(Command::Enroll {
+                        config: self.config.clone(),
+                        enrollment_token: enrollment_token.into(),
+                    });
+                } else {
+                    self.connect();
+                }
+            }
+        });
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
@@ -1002,10 +1021,11 @@ impl Gameroom {
     }
 
     fn fit_window_height(&mut self, ctx: &egui::Context, content_height: f32) {
-        let (size, monitor_height, system_sized) = ctx.input(|input| {
+        let (size, time, monitor_height, system_sized) = ctx.input(|input| {
             let viewport = input.viewport();
             (
                 input.viewport_rect().size(),
+                input.time,
                 viewport.monitor_size.map(|size| size.y),
                 viewport.maximized == Some(true)
                     || viewport.fullscreen == Some(true)
@@ -1013,22 +1033,45 @@ impl Gameroom {
             )
         });
         if system_sized {
+            self.next_resize_at = None;
             return;
         }
         // Leave room for window decorations and system UI on small displays.
         let max_height = monitor_height
             .map_or(MAX_AUTO_HEIGHT, |height| height - 80.0)
             .clamp(MIN_HEIGHT, MAX_AUTO_HEIGHT);
-        let height = content_height.ceil().clamp(MIN_HEIGHT, max_height);
+        let measured = content_height.ceil().clamp(MIN_HEIGHT, max_height);
         // Fit on content changes so idle repaints leave a user-resized window alone.
-        if self
-            .last_fit_height
-            .is_some_and(|last| (last - height).abs() < 2.0)
-        {
-            return;
-        }
-        self.last_fit_height = Some(height);
-        if (size.y - height).abs() >= 2.0 {
+        let animation_id = egui::Id::unique("window height");
+        let height = if let Some(previous) = self.last_fit_height {
+            let target = if (previous - measured).abs() >= 2.0 {
+                measured
+            } else {
+                previous
+            };
+            self.last_fit_height = Some(target);
+            if let Some(next) = self.next_resize_at {
+                // Native resize events can trigger redraws before another resize is due.
+                if time < next {
+                    ctx.request_repaint_after(Duration::from_secs_f64(next - time));
+                    return;
+                }
+            } else {
+                if target == previous {
+                    return;
+                }
+                // Start at the native height, which can differ after a manual resize.
+                ctx.animate_value_with_time(animation_id, size.y, 0.0);
+            }
+            let height = ctx.animate_value_with_time(animation_id, target, WINDOW_RESIZE_SECONDS);
+            self.next_resize_at =
+                (height != target).then(|| time + WINDOW_RESIZE_INTERVAL.as_secs_f64());
+            height.round()
+        } else {
+            self.last_fit_height = Some(measured);
+            measured
+        };
+        if (size.y - height).abs() >= 1.0 {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(size.x, height)));
         }
     }
@@ -1109,19 +1152,193 @@ mod tests {
         )
     }
 
+    fn stream_frame(
+        ctx: &egui::Context,
+        client: &mut Gameroom,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(600.0, 640.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| client.draw(ui),
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    fn text_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label:?} in Stream"))
+    }
+
+    fn click(ctx: &egui::Context, client: &mut Gameroom, label: &str) -> egui::FullOutput {
+        let pos = text_position(&stream_frame(ctx, client, vec![]), label);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        stream_frame(
+            ctx,
+            client,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        stream_frame(ctx, client, vec![button(false)])
+    }
+
     #[test]
-    fn generate_password_updates_and_syncs_settings_without_revealing_it() {
+    fn generate_keeps_the_saved_password_in_the_editor_and_available_to_copy() {
+        let ctx = egui::Context::default();
+        style(&ctx);
         let (commands, receive_commands) = std::sync::mpsc::channel();
         let (_events, receive_events) = std::sync::mpsc::channel();
         let mut client = Gameroom::with_channels(Config::default(), commands, receive_events);
-        client.generate_password();
+        click(&ctx, &mut client, "Set password");
+        click(&ctx, &mut client, "Generate");
         assert_eq!(client.config.stream_password.len(), 32);
+        assert_eq!(
+            client.password_draft.as_deref(),
+            Some(client.config.stream_password.as_str())
+        );
         assert!(!client.show_stream_password);
-        assert!(client.notice.is_empty());
         let Command::Sync(config) = receive_commands.try_recv().unwrap() else {
             panic!("Generated password must be saved and synced");
         };
         assert_eq!(config.stream_password, client.config.stream_password);
+        let output = click(&ctx, &mut client, "Copy password");
+        assert!(
+            output
+                .platform_output
+                .commands
+                .contains(&egui::OutputCommand::CopyText(config.stream_password))
+        );
+        click(&ctx, &mut client, "Done");
+        assert!(client.password_draft.is_none());
+    }
+
+    #[test]
+    fn connect_reenrolls_at_the_same_url_and_uses_the_new_credentials() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (commands, receive_commands) = std::sync::mpsc::channel();
+        let (events, receive_events) = std::sync::mpsc::channel();
+        let config = Config {
+            device_id: "old-device".into(),
+            device_token: "old-credential".into(),
+            enrollment_origin: Some(Config::default().server),
+            ..Config::default()
+        };
+        let mut client = Gameroom::with_channels(config, commands, receive_events);
+        assert!(client.config.enrolled_for_selected_server());
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        let server = text_position(&output, "Server URL");
+        let name = text_position(&output, "Name");
+        let token = text_position(&output, "Token");
+        assert_eq!(name.y, token.y);
+        assert!(name.x < token.x);
+        assert!(server.y > name.y);
+
+        click(&ctx, &mut client, "Paste token");
+        stream_frame(
+            &ctx,
+            &mut client,
+            vec![egui::Event::Paste(" new-token ".into())],
+        );
+        click(&ctx, &mut client, "Connect");
+        let Command::Enroll {
+            mut config,
+            enrollment_token,
+        } = receive_commands.try_recv().unwrap()
+        else {
+            panic!("Enrollment must be available for a previously enrolled server");
+        };
+        assert_eq!(enrollment_token, "new-token");
+
+        assert!(client.generate_password());
+        assert!(receive_commands.try_recv().is_err());
+        config.device_id = "new-device".into();
+        config.device_token = "new-credential".into();
+        events.send(Event::Config(config)).unwrap();
+        client.poll();
+        assert!(client.enrollment_token.is_empty());
+        let Command::Sync(config) = receive_commands.try_recv().unwrap() else {
+            panic!("Changes made during enrollment must sync after enrollment finishes");
+        };
+        assert_eq!(config.device_token, "new-credential");
+        assert_eq!(config.stream_password, client.config.stream_password);
+        assert_eq!(config.stream_password.len(), 32);
+
+        let Command::Connect(config) = receive_commands.try_recv().unwrap() else {
+            panic!("Connection must start as soon as enrollment succeeds");
+        };
+        assert_eq!(config.device_id, "new-device");
+        assert_eq!(config.device_token, "new-credential");
+        assert_eq!(client.connection_state, ConnectionState::Connecting);
+    }
+
+    #[test]
+    fn connect_with_a_token_enrolls_a_new_presenter_and_allows_retry() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (commands, receive_commands) = std::sync::mpsc::channel();
+        let (events, receive_events) = std::sync::mpsc::channel();
+        let config = Config {
+            server: "https://watch.test".into(),
+            device_name: "Test presenter".into(),
+            ..Config::default()
+        };
+        let mut client = Gameroom::with_channels(config, commands, receive_events);
+        assert!(!client.config.enrolled_for_selected_server());
+        client.enrollment_token = "first-token".into();
+        click(&ctx, &mut client, "Connect");
+        let Command::Enroll { enrollment_token, .. } = receive_commands.try_recv().unwrap() else {
+            panic!("A new presenter must enroll on Connect");
+        };
+        assert_eq!(enrollment_token, "first-token");
+        events
+            .send(Event::Log("Registration: Invalid token".into()))
+            .unwrap();
+        client.poll();
+        assert_eq!(client.enrollment_token, "first-token");
+        assert_eq!(client.connection_state, ConnectionState::Disconnected);
+        assert!(receive_commands.try_recv().is_err());
+
+        client.enrollment_token = "fresh-token".into();
+        click(&ctx, &mut client, "Connect");
+        let Command::Enroll {
+            mut config,
+            enrollment_token,
+        } = receive_commands.try_recv().unwrap()
+        else {
+            panic!("Connect must allow another attempt after an enrollment failure");
+        };
+        assert_eq!(enrollment_token, "fresh-token");
+        config.device_id = "new-device".into();
+        config.device_token = "new-credential".into();
+        config.enrollment_origin = Some(config.server.clone());
+        events.send(Event::Config(config)).unwrap();
+        client.poll();
+        let Command::Connect(config) = receive_commands.try_recv().unwrap() else {
+            panic!("Successful enrollment must open the connection");
+        };
+        assert_eq!(config.server, "https://watch.test");
+        assert_eq!(config.device_name, "Test presenter");
+        assert!(config.enrolled_for_selected_server());
     }
 
     #[test]
@@ -1203,7 +1420,7 @@ mod tests {
                 ..Default::default()
             };
             let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
-            viewport.monitor_size = Some(Vec2::new(900.0, 620.0));
+            viewport.monitor_size = Some(Vec2::new(900.0, 700.0));
             viewport.maximized = Some(maximized);
             input
         };
@@ -1218,23 +1435,44 @@ mod tests {
                     _ => None,
                 })
         };
+        let resize_frames = |client: &mut Gameroom, mut size: Vec2| {
+            let mut heights = vec![size.y];
+            for _ in 0..15 {
+                if let Some(next) = requested_size(client, frame(size, false)) {
+                    assert_eq!(next.x, size.x);
+                    size = next;
+                    heights.push(size.y);
+                }
+            }
+            assert_eq!(client.last_fit_height, Some(size.y));
+            assert!(client.next_resize_at.is_none());
+            (size, heights)
+        };
         let size = Vec2::new(740.0, 700.0);
         let stream = requested_size(&mut client, frame(size, false)).unwrap();
         assert_eq!(stream.x, size.x);
-        assert!(stream.y < 540.0);
-        assert!(requested_size(&mut client, frame(size, false)).is_none());
+        assert!(stream.y < 620.0);
+        let manually_resized = stream - Vec2::new(0.0, 20.0);
+        assert!(requested_size(&mut client, frame(manually_resized, false)).is_none());
 
         client.password_draft = Some(String::new());
-        let password = requested_size(&mut client, frame(stream, false)).unwrap();
-        assert!(password.y > stream.y);
+        let (password, opening) = resize_frames(&mut client, manually_resized);
+        assert!(opening.len() > 2);
+        assert!(opening.windows(2).all(|pair| pair[0] < pair[1]));
+
+        client.password_draft = None;
+        let (closed, closing) = resize_frames(&mut client, password);
+        assert_eq!(closed, stream);
+        assert!(closing.len() > 2);
+        assert!(closing.windows(2).all(|pair| pair[0] > pair[1]));
 
         client.tab = Tab::Diagnostics;
-        assert!(requested_size(&mut client, frame(password, true)).is_none());
-        let diagnostics = requested_size(&mut client, frame(password, false)).unwrap();
+        assert!(requested_size(&mut client, frame(closed, true)).is_none());
+        let (diagnostics, _) = resize_frames(&mut client, closed);
         assert!(diagnostics.y < stream.y);
 
         client.logs.extend((0..120).map(|i| format!("Event {i}")));
-        let capped = requested_size(&mut client, frame(diagnostics, false)).unwrap();
-        assert_eq!(capped.y, 540.0);
+        let (capped, _) = resize_frames(&mut client, diagnostics);
+        assert_eq!(capped.y, 620.0);
     }
 }
