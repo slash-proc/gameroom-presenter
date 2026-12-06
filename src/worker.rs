@@ -68,6 +68,15 @@ struct Finished {
 }
 
 pub fn spawn() -> (stdmpsc::Sender<Command>, stdmpsc::Receiver<Event>) {
+    spawn_worker(false)
+}
+
+#[cfg(bundled_capture)]
+pub fn spawn_with_bundled_capture() -> (stdmpsc::Sender<Command>, stdmpsc::Receiver<Event>) {
+    spawn_worker(true)
+}
+
+fn spawn_worker(bundled_capture: bool) -> (stdmpsc::Sender<Command>, stdmpsc::Receiver<Event>) {
     let (commands, receive) = stdmpsc::channel();
     let (events, event_rx) = stdmpsc::channel();
     let (async_tx, async_rx) = mpsc::unbounded_channel();
@@ -79,7 +88,7 @@ pub fn spawn() -> (stdmpsc::Sender<Command>, stdmpsc::Receiver<Event>) {
         }
     });
     std::thread::spawn(move || match tokio::runtime::Runtime::new() {
-        Ok(runtime) => runtime.block_on(run(async_rx, events.clone())),
+        Ok(runtime) => runtime.block_on(run(async_rx, events.clone(), bundled_capture)),
         Err(error) => {
             let _ = events.send(Event::Log(format!("Cannot start runtime: {error}")));
         }
@@ -130,7 +139,11 @@ async fn stop(stream: &mut Option<Stream>) {
         }
     }
 }
-async fn run(mut rx: mpsc::UnboundedReceiver<Command>, events: stdmpsc::Sender<Event>) {
+async fn run(
+    mut rx: mpsc::UnboundedReceiver<Command>,
+    events: stdmpsc::Sender<Event>,
+    bundled_capture: bool,
+) {
     let mut config = Config::default();
     let mut socket: Option<Socket> = None;
     let mut session: Option<ServerSession> = None;
@@ -277,7 +290,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Command>, events: stdmpsc::Sender<E
                                             let Some(active) = session.clone() else { continue };
                                             let (cancel,receive)=oneshot::channel();let events=events.clone();let tx=finished_tx.clone();
                                             let stream_request=request.clone();
-                                            let task=tokio::spawn(async move {let result=publish(active,settings,room,receive,events,request.clone(),tx.clone()).await;
+                                            let task=tokio::spawn(async move {let result=publish(active,settings,room,receive,events,request.clone(),tx.clone(),bundled_capture).await;
                                                 let _=tx.send(Finished{request,result});});stream=Some(Stream{request:stream_request,cancel,task});
                                         }
                                         Err(e)=>{if let Some(ws)=socket.as_mut(){let _=send(ws,json!({"type":"result","request_id":request,"ok":false,"error":e.to_string()})).await;}}
@@ -357,17 +370,21 @@ pub fn native_path() -> Result<PathBuf> {
         "gamestream-client"
     }))
 }
-fn process(path: &std::path::Path) -> tokio::process::Command {
+fn capture_command(bundled_capture: bool) -> Result<tokio::process::Command> {
+    let self_capture = bundled_capture && std::env::var_os("GAMESTREAM_CLIENT").is_none();
+    let path = if self_capture {
+        std::env::current_exe()?
+    } else {
+        native_path()?
+    };
+    ensure!(path.exists(), "Native relay is missing: {}", path.display());
+    let mut command = tokio::process::Command::new(path);
     #[cfg(windows)]
-    {
-        let mut command = tokio::process::Command::new(path);
-        command.creation_flags(0x08000000);
-        command
+    command.creation_flags(0x08000000);
+    if self_capture {
+        command.arg("--capture");
     }
-    #[cfg(not(windows))]
-    {
-        tokio::process::Command::new(path)
-    }
+    Ok(command)
 }
 async fn publish(
     session: ServerSession,
@@ -377,11 +394,11 @@ async fn publish(
     events: stdmpsc::Sender<Event>,
     request: String,
     finished: mpsc::UnboundedSender<Finished>,
+    bundled_capture: bool,
 ) -> Result<()> {
-    let path = native_path()?;
-    ensure!(path.exists(), "Native relay is missing: {}", path.display());
+    let mut params = capture_command(bundled_capture)?;
     let output = tokio::select! {
-        result = tokio::time::timeout(SEND_TIMEOUT, process(&path).kill_on_drop(true).arg("--launch-params").output()) => result??,
+        result = tokio::time::timeout(SEND_TIMEOUT, params.kill_on_drop(true).arg("--launch-params").output()) => result??,
         _ = &mut cancel => return Ok(()),
     };
     ensure!(
@@ -405,7 +422,7 @@ async fn publish(
         "bitrate":settings.bitrate,"codec":settings.codec}),
     )
     .await?;
-    let mut child = process(&path)
+    let mut child = capture_command(bundled_capture)?
         .args([
             settings.host.clone(),
             launch.version,

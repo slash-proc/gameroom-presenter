@@ -22,11 +22,20 @@ const VERSION: &str = match option_env!("GAMEROOM_VERSION") {
 };
 
 fn main() -> eframe::Result {
+    #[cfg(bundled_capture)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--capture")
+    {
+        gameroom::capture::run();
+    }
     if std::env::args().any(|arg| arg == "--version") {
         println!("Gameroom {VERSION}");
         return Ok(());
     }
     if std::env::args().any(|arg| arg == "--smoke-test") {
+        #[cfg(bundled_capture)]
+        gameroom::capture::smoke_test().expect("Run bundled capture from the presenter executable");
         let config = Config::load().expect("Read smoke-test profile");
         config
             .settings
@@ -124,6 +133,9 @@ impl Gameroom {
             Ok(config) => (config, None),
             Err(error) => (Config::default(), Some(format!("Profile: {error:#}"))),
         };
+        #[cfg(bundled_capture)]
+        let (commands, events) = worker::spawn_with_bundled_capture();
+        #[cfg(not(bundled_capture))]
         let (commands, events) = worker::spawn();
         let _ = commands.send(Command::CheckPairing(config.settings.host.clone()));
         let mut app = Self::with_channels(config, commands, events);

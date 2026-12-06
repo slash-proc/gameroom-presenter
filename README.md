@@ -8,16 +8,20 @@ The application is named Gameroom.
 
 Release packages: [GitHub Releases](https://github.com/slash-proc/gameroom-presenter/releases).
 
-| Platform | Archive | Start |
+| Platform | Standalone executable | Archive with notices |
 | --- | --- | --- |
-| Windows x64 | `Gameroom-vX.Y.Z-Windows-x64.zip` | `Gameroom.exe` |
-| Linux x64 | `Gameroom-vX.Y.Z-Linux-x64.tar.gz` | `./gameroom` |
+| Windows x64 | `Gameroom-vX.Y.Z-Windows-x64.exe` | `Gameroom-vX.Y.Z-Windows-x64.zip` |
+| Linux x64 | `Gameroom-vX.Y.Z-Linux-x64` | `Gameroom-vX.Y.Z-Linux-x64.tar.gz` |
 
-Extract the entire archive and keep its files together. Python, Rust, and Docker
+On Windows, run the downloaded executable. On Linux, grant execute permission
+with `chmod +x Gameroom-vX.Y.Z-Linux-x64`, then run it. From the archives,
+launch `Gameroom.exe` on Windows or `./gameroom` on Linux.
+
+The executable includes the capture helper and OpenSSL. Python, Rust, and Docker
 are not required to run the application.
 
 Linux requires glibc 2.36 or newer, X11/XWayland, OpenGL, and
-`libxkbcommon-x11-0`. The launcher loads the bundled OpenSSL libraries.
+`libxkbcommon-x11-0`.
 
 ## Connect and stream
 

@@ -1,7 +1,9 @@
-name: Release native client
+name: Build and release native client
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*.*.*'
 
@@ -9,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-client-${{ github.ref }}
+  group: release-client-${{ github.ref_type == 'tag' && github.ref || github.run_id }}
   cancel-in-progress: false
 
 defaults:
@@ -24,6 +26,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Require a stable SemVer tag
+        if: github.ref_type == 'tag'
         id: version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -45,15 +48,17 @@ jobs:
           - platform: linux
             profile: desktop
             service: linux-build
-            extension: tar.gz
             archive: Gameroom-Linux-x64.tar.gz
+            binary: linux/gameroom
+            executable: Linux-x64
           - platform: windows
             profile: windows
             service: windows-build
-            extension: zip
             archive: Gameroom-Windows-x64.zip
+            binary: windows/Gameroom.exe
+            executable: Windows-x64.exe
     env:
-      RELEASE_TAG: ${{ github.ref_name }}
+      BUILD_LABEL: ${{ github.ref_name }}
       GAMEROOM_VERSION: ${{ needs.validate.outputs.version }}
       TMPDIR: ${{ github.workspace }}/build/tmp
     steps:
@@ -69,21 +74,25 @@ jobs:
           BUILD_SERVICE: ${{ matrix.service }}
         run: |
           docker compose --profile "$BUILD_PROFILE" run --build --rm --no-deps "$BUILD_SERVICE"
-      - name: Collect versioned release archive
+      - name: Collect build files
         env:
           ARCHIVE: ${{ matrix.archive }}
+          BINARY: ${{ matrix.binary }}
+          EXECUTABLE: ${{ matrix.executable }}
         run: |
           mkdir -p build/release
-          cp -- "build/$ARCHIVE" "build/release/Gameroom-$RELEASE_TAG-${ARCHIVE#Gameroom-}"
+          cp -- "build/$ARCHIVE" "build/release/Gameroom-$BUILD_LABEL-${ARCHIVE#Gameroom-}"
+          cp -- "build/$BINARY" "build/release/Gameroom-$BUILD_LABEL-$EXECUTABLE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: client-${{ matrix.platform }}
-          path: build/release/*.${{ matrix.extension }}
+          path: build/release/*
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
   publish:
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -102,15 +111,17 @@ jobs:
       - name: Checksum and publish both native packages
         working-directory: build/release
         run: |
-          sha256sum "Gameroom-$RELEASE_TAG-Linux-x64.tar.gz" \
-            "Gameroom-$RELEASE_TAG-Windows-x64.zip" > SHA256SUMS
+          files=(
+            "Gameroom-$RELEASE_TAG-Linux-x64"
+            "Gameroom-$RELEASE_TAG-Linux-x64.tar.gz"
+            "Gameroom-$RELEASE_TAG-Windows-x64.exe"
+            "Gameroom-$RELEASE_TAG-Windows-x64.zip"
+          )
+          sha256sum "${files[@]}" > SHA256SUMS
           if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" \
-              "Gameroom-$RELEASE_TAG-Linux-x64.tar.gz" \
-              "Gameroom-$RELEASE_TAG-Windows-x64.zip" SHA256SUMS
+            gh release upload "$RELEASE_TAG" "${files[@]}" SHA256SUMS
           else
             gh release create "$RELEASE_TAG" --verify-tag --title "Gameroom $RELEASE_TAG" \
               --generate-notes \
-              "Gameroom-$RELEASE_TAG-Linux-x64.tar.gz" \
-              "Gameroom-$RELEASE_TAG-Windows-x64.zip" SHA256SUMS
+              "${files[@]}" SHA256SUMS
           fi

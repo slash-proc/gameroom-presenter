@@ -36,22 +36,18 @@ cmake -S native -B build/native-windows -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTE
   -DOPENSSL_CRYPTO_LIBRARY="$ssl_lib/libcrypto.a" -DOPENSSL_SSL_LIBRARY="$ssl_lib/libssl.a" \
   -DCMAKE_EXE_LINKER_FLAGS='-static -lcrypt32 -lws2_32 -lbcrypt'
 cmake --build build/native-windows -j4
+export GAMEROOM_CAPTURE_BUILD="$PWD/build/native-windows"
 export OPENSSL_DIR="$PWD/build/openssl-windows" OPENSSL_LIB_DIR="$ssl_lib" OPENSSL_STATIC=1
 export PKG_CONFIG_ALLOW_CROSS=1
 cargo build --locked --manifest-path Cargo.toml --release --target x86_64-pc-windows-gnu
 rm -rf build/windows
 mkdir -p build/windows
-cp build/native-windows/gamestream-client.exe build/windows/
 cp build/windows-target/x86_64-pc-windows-gnu/release/Gameroom.exe build/windows/
 version="${GAMEROOM_VERSION:-}"
 if [ -z "$version" ]; then
   version=$(cargo metadata --offline --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "gameroom") | .version')
 fi
 printf 'Gameroom %s\n' "$version" > build/windows/VERSION.txt
-for dll in libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll; do
-  dll_path=$(x86_64-w64-mingw32-gcc -print-file-name="$dll")
-  if [ -f "$dll_path" ]; then cp "$dll_path" build/windows/; fi
-done
 cp LICENSE build/windows/LICENSE.txt
 cp THIRD_PARTY.md build/windows/THIRD_PARTY.txt
 cp third_party/moonlight-common-c/LICENSE.txt build/windows/MOONLIGHT-LICENSE.txt

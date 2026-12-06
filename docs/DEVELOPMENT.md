@@ -18,7 +18,8 @@ repository is required.
 Rust owns the GUI, persisted profile, server connection, and capture lifecycle.
 `src/connection.rs` binds the enrolled credentials and TLS settings to one
 server origin for the worker. `native/` adapts Moonlight's C callbacks to the
-media wire format across a subprocess boundary. `third_party/` holds upstream
+media wire format across a subprocess boundary. The release executable starts a
+second copy of itself in capture mode. `third_party/` holds upstream
 sources and `scripts/` holds package and development commands.
 
 The server owns the player and WASM processing core. The presenter follows its
@@ -36,8 +37,7 @@ docker compose --profile desktop run --build --rm linux-build
 This compiles the native relay and Rust GUI, runs library and GUI state tests and the
 configuration smoke check, and creates `build/Gameroom-Linux-x64.tar.gz`.
 
-The package contains `Gameroom`, the `gameroom` launcher, the native capture
-helper, and bundled libraries. The launcher loads the bundled OpenSSL libraries.
+The package contains the standalone `gameroom` executable and license notices.
 
 ## Windows cross-build
 
@@ -46,7 +46,7 @@ docker compose --profile windows run --build --rm windows-build
 ```
 
 This cross-compiles with MinGW and creates `build/Gameroom-Windows-x64.zip`,
-containing `Gameroom.exe`, the native capture helper, DLLs, and licenses.
+containing the standalone `Gameroom.exe` and license notices.
 OpenSSL source is pinned by version and SHA-256 in `dependencies.json`.
 
 Compiler caches, downloads, packages, and test output stay under `build/`.
@@ -79,10 +79,14 @@ Those require a real Windows machine.
 
 ## Release workflow
 
-The [release workflow](../.github/workflows/release-client.yml) runs on pushed
-stable tags such as `v0.3.0`. Tags must use `vMAJOR.MINOR.PATCH`, without leading
-zeros, prerelease suffixes, or build metadata. Presenter and server releases
-are independent.
+The [build and release workflow](../.github/workflows/release-client.yml)
+builds both platforms on every push to `main` and every stable release tag
+push. Builds on `main` upload artifacts to the workflow run. Only tag builds
+publish a GitHub Release. Push `main` and wait for both builds to pass before
+tagging that commit.
+
+Release tags must use `vMAJOR.MINOR.PATCH`, without leading zeros, prerelease
+suffixes, or build metadata. Presenter and server releases are independent.
 
 Separate Linux runners build the Linux and Windows packages through Compose.
 The builds need no Sunshine host, Discord token, or private credentials. CI
@@ -91,9 +95,12 @@ in the binary, `--version` output, and its smoke-test result. Packages include
 `VERSION.txt`. Local builds use the version in `Cargo.toml` unless explicitly
 overridden; release builds do not rewrite manifests or lockfiles.
 
-After both platforms build, the workflow uploads these GitHub Release assets:
+After both platforms build for a release tag, the workflow publishes these
+GitHub Release assets:
 
+- `Gameroom-vX.Y.Z-Linux-x64`
 - `Gameroom-vX.Y.Z-Linux-x64.tar.gz`
+- `Gameroom-vX.Y.Z-Windows-x64.exe`
 - `Gameroom-vX.Y.Z-Windows-x64.zip`
 - `SHA256SUMS`
 
