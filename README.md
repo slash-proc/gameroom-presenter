@@ -43,12 +43,12 @@ you apply changes. Existing viewers reconnect and enter the new password.
 
 The server must have `DISCORD_ENABLED=true`.
 
-If the server enables enrollment for your Discord server, run `/startstream`
+If the server enables enrollment for your Discord server, run `/stream`
 there. The private response includes the server URL and a one-use enrollment
 token. Enter them in **Relay connection**, enroll, and connect. Your Discord
 account is linked automatically, and stream setup continues. The invitation
 expires after ten minutes. If connection takes more than five minutes, run
-`/startstream` again after connecting.
+`/stream` again after connecting.
 
 For a manually enrolled presenter, click **Link Discord account** while connected and run the displayed
 `/linkrelay` command in Discord. The code expires after five minutes. Enable
