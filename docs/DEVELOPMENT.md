@@ -22,6 +22,75 @@ media wire format across a subprocess boundary. The release executable starts a
 second copy of itself in capture mode. `third_party/` holds upstream
 sources and `scripts/` holds package and development commands.
 
+Local capture is a second native helper, `gameroom-local`, built from the
+Sunshine-derived adapters under `third_party/sunshine/` and `native/`.
+It captures one display (X11 primary output, Wayland portal selection, or
+Windows DXGI duplication) or one running window (XComposite, window-only portal
+selection, or Windows Graphics Capture), encodes SDR video, and captures stereo system audio
+(PulseAudio/PipeWire Pulse monitor or WASAPI loopback). NVENC and Linux VA-API
+are probed at the requested codec; Windows also tries hardware Media Foundation.
+Software H.264 is the final encoder candidate when H.264 is selected. Encoder
+selection does not change the requested codec; HEVC/AV1 fail if no matching
+hardware encoder can initialize. The publisher also rejects a helper codec
+that differs from the requested one. The initial implementation uploads RAM
+frames for hardware encoding; it does not yet retain GPU surfaces end to end.
+Sunshine host services and GameStream over localhost are excluded.
+
+The existing settings schema identifies local capture with
+`host: "local://desktop"` or `host: "local://window/<target>"`. This survives normalization by existing servers,
+including saved settings and Discord presets. Other host values keep their
+existing remote Sunshine meaning, including `127.0.0.1`. New profiles select
+local capture and H.264. No server update is required.
+
+Window targets contain the platform, native handle, and process ID; they are
+validated again when capture starts and on each frame. A closed or minimized
+window stops capture without falling back to the desktop. Desktop and window
+restore tokens are separate. The compositor must support window sources.
+The helper's capability probe reports whether its backend has a native source
+picker. This computer invokes it directly: Wayland requests monitor/window
+sources together, while supported Windows versions use GraphicsCapturePicker.
+Windows checks runtime activation and capture support, with enumeration as its
+fallback. Remote Sunshine and backends without a picker use the same anchored,
+scrolling menu. The selected remote application is a left-aligned dropdown;
+there is no wrapper modal, search field, or separate Choose button.
+New profiles default to the local desktop. Native selection starts
+`--prepare-source` immediately with a fresh system picker.
+The worker retains that child and the exact portal session. Its bounded JSON
+selection response contains no media; it waits for `start width height fps kbps
+codec` on stdin before initializing an encoder or audio. The publisher consumes
+that prepared child rather than opening a second chooser. The selection response
+identifies desktop/window (Wayland) or an opaque item and title (Windows), so a
+prepared display also follows the desktop settings path. New window/item streams
+require a prepared selection. A live Wayland quality restart may use its restore
+token; Windows asks its picker again. Cancel/source changes discard the pending
+or prepared child. The explicit `--prepare-window <target>` mode also exercises
+this protocol in the isolated X11 media check.
+Windows capture uses a free-threaded WinRT frame pool with D3D11 readback;
+`native/windows_wgc.h` supplies ABI declarations missing from MinGW's headers.
+Application audio remains system loopback on all platforms.
+
+Remote Sunshine application lists come from the paired host's authenticated
+`/applist` endpoint with its saved certificate pin. Configured titles map to
+their launch IDs; an empty ID resolves the Desktop entry by name and reports
+an error when it is absent. Lists are scoped to the current host and refreshed
+after pairing or on request. The GameStream API exposes configured launch
+entries, not a remote enumeration of running windows.
+
+The helper writes one bounded JSON line reporting the selected codec/encoder,
+then the same `GSW1` binary media records as the Moonlight helper. The publisher
+waits for the handshake before describing the source and for a video packet
+before acknowledging startup. `keyframe` and `stop` lines on stdin control
+both helpers. Closing stdin stops capture. Pipe sizes and publication timeouts
+bound buffering; the parent kills an unresponsive helper during teardown.
+
+`scripts/build-capture-deps.sh` downloads SHA-256-pinned FFmpeg, x264, Opus,
+and NVIDIA headers and builds only the required native libraries in Compose.
+`scripts/bundle-local-capture.sh` prepares a manifest of the helper and its
+Linux runtime libraries. `build.rs` embeds that bundle in the standalone
+presenter. Runtime extraction verifies content hashes and uses a versioned
+directory under Gameroom's saved data. No developer toolchain or separate
+Sunshine installation is required on the user's machine.
+
 The server owns the player and WASM processing core. The presenter follows its
 [media protocol](https://github.com/slash-proc/gameroom-server/blob/main/PROTOCOL.md)
 and [control API](https://github.com/slash-proc/gameroom-server/blob/main/server/README.md).
@@ -52,10 +121,44 @@ OpenSSL source is pinned by version and SHA-256 in `dependencies.json`.
 Compiler caches, downloads, packages, and test output stay under `build/`.
 They are separate from the application's persistent user data.
 
+## Attendee snapshots
+
+The presenter accepts `{"type":"viewers","room_id":"…","viewers":["Alice","Bob"]}`
+over its existing authenticated control connection. Each message replaces the
+list for the active room; duplicate names remain separate viewer connections.
+The count is the list length. A missing snapshot means unknown, while `[]`
+means zero viewers. Older servers continue to work without attendee information.
+
+Room state precedes the initial snapshot and establishes the active room ID.
+The presenter ignores snapshots for other rooms, clears the list on stop/error
+or disconnect, and retains it during capture restarts in the same room. Reconnects
+require a fresh snapshot. Attendee state and the drawer toggle are not persisted.
+GUI state tests cover those transitions and the right-side drawer's placement
+without requesting native window resize commands.
+
+Discord-managed presenter names use additive `name` and `name_locked` fields
+on enrollment and the initial control response. A later
+`{"type":"presenter_name","name":"username","name_locked":true}` update
+supports an already-linked presenter's Discord start. The worker applies the
+verified enrollment identity before connecting, and the GUI disables the Name
+editor while the server marks it managed. Capture configuration events retain
+the authoritative name. The lock is session state and clears on disconnect;
+ordinary enrollments and older servers keep the existing local Name behavior.
+
+The ignored `server_viewer_transcript_replays_in_the_attendee_drawer` and
+`server_identity_transcript_fills_and_locks_the_name` tests replay sanitized
+server integration evidence through the real GUI event handling. Supply the
+JSON paths through `GAMEROOM_VIEWER_TRANSCRIPT` and
+`GAMEROOM_IDENTITY_TRANSCRIPT` inside the build container and run the selected
+test with `-- --ignored`. These fixtures are test artifacts, not build inputs.
+
 ## Smoke checks
 
 The Linux builder runs `--smoke-test` automatically. It checks startup
-configuration without opening a window. `--ui-smoke-test` opens the desktop UI,
+configuration and the bundled PipeWire client runtime without opening a window
+or capturing a desktop. The PipeWire check creates a context, opens a local
+socket pair, and exports a video node, exercising the native protocol and
+client-node modules. `--ui-smoke-test` opens the desktop UI,
 renders ten frames, writes its result, and closes. Neither check captures a
 Sunshine session.
 
@@ -131,3 +234,65 @@ its results to `build/browser/`. To coordinate the quality-change and stop
 checks with the server's `tests/browser-room.py`, set
 `GAMEROOM_SMOKE_OUTPUT_DIR` to the server checkout's `build/browser/` directory.
 The host runs the two existing Compose services separately.
+
+## Local capture integration check
+
+After a Linux build, run:
+
+```sh
+docker compose --profile desktop run --rm linux-build bash scripts/test-local-capture.sh
+```
+
+This creates an isolated Xvfb desktop and PulseAudio test sink inside the build
+container. It captures three desktop sessions and three window sessions at two resolutions, requests fresh IDRs,
+checks media timestamps and sequence numbers, verifies clean shutdown, decodes
+the video with the system FFmpeg test tool, and decodes actual Opus packets to
+confirm non-silent stereo audio. The window fixture is completely covered by
+another window, so changing decoded frames establish capture independent of
+desktop occlusion. Window sessions also use the prepare/start protocol and check
+that no media appears before the start command. A closed-window check rejects the old target without
+producing a stream. A local TLS WebSocket ingest fixture exercises
+the Rust publisher and viewer-join keyframe forwarding. It uses no real desktop,
+pairing, server token, or external server. Results stay in
+`build/local-capture-smoke/` and `build/local-window-smoke/`.
+
+PipeWire's configuration and native/client-node modules are bundled alongside
+its shared library and SPA support plugin. The helper uses private
+`PIPEWIRE_CONFIG_DIR`, `PIPEWIRE_MODULE_DIR`, and `SPA_PLUGIN_DIR` paths so its
+library does not load a different version of the desktop's client modules.
+The child preloads the host's matching libva/libva-drm/libdrm group when present,
+so the bundled older VA-API loader cannot override the installed graphics
+driver's ABI. The bundled graphics libraries remain a fallback on systems
+without that host group. Only the child environment changes.
+This client still connects to the desktop's portal-authorized PipeWire remote.
+To check the packaged runtime in a container without PipeWire installed:
+
+```sh
+docker compose --profile tools run --rm tooling bash scripts/test-pipewire-runtime.sh
+```
+
+This also reproduces failure with missing configuration/modules and checks
+that the standalone presenter overrides incompatible inherited search paths.
+
+Wayland portal behavior, Windows desktop/window capture and hardware encoders require
+desktop/driver checks on their target systems. Wine configuration checks do not
+validate DXGI or WASAPI. Audio capture retries on device disconnection while video
+continues. Selecting a different default output during a live session may require
+restarting capture on PulseAudio desktops.
+
+For a synthetic encoder check without a desktop, audio, or server connection,
+build the `encoder-probe` example in the Linux Compose service with the same
+`GAMEROOM_LOCAL_CAPTURE_DIR` and `GAMEROOM_CAPTURE_BUILD` values as the Linux
+build script. Run its native binary on the target machine:
+
+```sh
+GAMEROOM_DATA="$PWD/build/encoder-probe-profile" \
+  build/linux-target/debug/examples/encoder-probe 1920 1200 120 30000 hevc \
+  build/encoder-probe.hevc
+```
+
+This uses the production helper extraction and child environment, encodes 120
+synthetic frames, requests two keyframes, and reports the actual codec/encoder,
+dimensions, frame rate, bitrate, and elapsed encoding time. The final elementary
+video output path is optional. The isolated desktop integration check asserts
+that unavailable HEVC/AV1 fail without substituting H.264.

@@ -2,8 +2,11 @@
 set -euo pipefail
 cd /workspace
 mkdir -p build/tmp build/logs
-cmake -S native -B build/native-linux -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE
+bash scripts/build-capture-deps.sh linux
+cmake -S native -B build/native-linux -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE -DCAPTURE_PREFIX="$PWD/build/capture-linux/install"
 cmake --build build/native-linux -j4
+bash scripts/bundle-local-capture.sh linux
+export GAMEROOM_LOCAL_CAPTURE_DIR="$PWD/build/local-runtime-linux"
 export GAMEROOM_CAPTURE_BUILD="$PWD/build/native-linux"
 export OPENSSL_STATIC=1 OPENSSL_LIB_DIR=/usr/lib/x86_64-linux-gnu OPENSSL_INCLUDE_DIR=/usr/include
 cargo test --locked --manifest-path Cargo.toml --lib --bin Gameroom
@@ -14,6 +17,11 @@ cp build/linux-target/release/Gameroom build/linux/gameroom
 cp LICENSE build/linux/LICENSE.txt
 cp THIRD_PARTY.md build/linux/THIRD_PARTY.txt
 cp third_party/moonlight-common-c/LICENSE.txt build/linux/MOONLIGHT-LICENSE.txt
+cp third_party/sunshine/LICENSE build/linux/SUNSHINE-LICENSE.txt
+cp build/capture-linux/ffmpeg/COPYING.GPLv3 build/linux/FFMPEG-LICENSE.txt
+cp build/capture-linux/x264/COPYING build/linux/X264-LICENSE.txt
+cp build/capture-linux/opus/COPYING build/linux/OPUS-LICENSE.txt
+cp -r build/local-runtime-linux/licenses build/linux/CAPTURE-NOTICES
 cp /usr/share/doc/libssl3/copyright build/linux/OPENSSL-LICENSE.txt
 cp README.md build/linux/README.txt
 version=$(build/linux/gameroom --version)

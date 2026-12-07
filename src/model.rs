@@ -2,6 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 static CONFIG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static DIRECTORY_MIGRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub const MAX_CAPTURE_DIMENSION: u32 = 8192;
+pub const MAX_CAPTURE_FPS: u32 = 240;
+// Kept in the existing host field so servers that normalize settings preserve
+// source selection in presets, saved settings, and Discord commands.
+pub const LOCAL_CAPTURE_HOST: &str = "local://desktop";
+pub const LOCAL_WINDOW_PREFIX: &str = "local://window/";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -17,24 +23,36 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".into(),
+            host: LOCAL_CAPTURE_HOST.into(),
             app_id: None,
-            width: 3840,
-            height: 2160,
-            fps: 120,
+            width: 1920,
+            height: 1080,
+            fps: 60,
             bitrate: 60000,
-            codec: "av1".into(),
+            codec: "h264".into(),
         }
     }
 }
 impl Settings {
+    pub fn is_local(&self) -> bool {
+        self.host == LOCAL_CAPTURE_HOST || self.window_target().is_some()
+    }
+
+    pub fn window_target(&self) -> Option<&str> {
+        self.host.strip_prefix(LOCAL_WINDOW_PREFIX)
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.host.is_empty(), "Enter the Sunshine address");
         anyhow::ensure!(
-            (1..=8192).contains(&self.width) && (1..=8192).contains(&self.height),
+            (1..=MAX_CAPTURE_DIMENSION).contains(&self.width)
+                && (1..=MAX_CAPTURE_DIMENSION).contains(&self.height),
             "Invalid resolution"
         );
-        anyhow::ensure!((1..=240).contains(&self.fps), "FPS must be 1–240");
+        anyhow::ensure!(
+            (1..=MAX_CAPTURE_FPS).contains(&self.fps),
+            "FPS must be 1–{MAX_CAPTURE_FPS}"
+        );
         anyhow::ensure!(
             (1000..=300000).contains(&self.bitrate),
             "Bitrate must be 1–300 Mbps"
@@ -43,6 +61,16 @@ impl Settings {
             ["h264", "hevc", "av1"].contains(&self.codec.as_str()),
             "Unknown codec"
         );
+        if self.is_local() {
+            anyhow::ensure!(
+                self.window_target().is_none_or(|target| !target.is_empty()),
+                "Choose an application window"
+            );
+            anyhow::ensure!(
+                self.width % 2 == 0 && self.height % 2 == 0,
+                "Local capture needs even width and height"
+            );
+        }
         Ok(())
     }
 }
@@ -81,6 +109,7 @@ pub enum Theme {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub sunshine_host: String,
     pub theme: Theme,
     pub server: String,
     pub certificate: String,
@@ -97,6 +126,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            sunshine_host: "127.0.0.1".into(),
             theme: Theme::default(),
             server: "https://localhost:18443".into(),
             certificate: String::new(),
@@ -151,12 +181,12 @@ fn migrate_directory(new: PathBuf, old: PathBuf) -> PathBuf {
     new
 }
 impl Config {
-    fn read(path: &std::path::Path) -> anyhow::Result<Self> {
+    fn read(path: &std::path::Path) -> anyhow::Result<Option<Self>> {
         use anyhow::Context;
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                return Ok(None);
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("Cannot read {}", path.display()));
@@ -168,10 +198,14 @@ impl Config {
         if config.enrollment_origin.is_none() && !config.device_token.is_empty() {
             config.enrollment_origin = Some(crate::connection::server_origin(&config.server)?);
         }
-        Ok(config)
+        Ok(Some(config))
     }
 
     pub fn load() -> anyhow::Result<Self> {
+        Ok(Self::load_saved()?.unwrap_or_default())
+    }
+
+    pub fn load_saved() -> anyhow::Result<Option<Self>> {
         Self::read(&directory().join("client.json"))
     }
     pub fn save(&self) -> anyhow::Result<()> {
@@ -239,6 +273,40 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_settings_round_trip_through_existing_server_fields() {
+        let local = super::Settings::default();
+        assert!(local.is_local());
+        local.validate().unwrap();
+        let encoded = serde_json::to_value(&local).unwrap();
+        let decoded: super::Settings = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, local);
+        let remote: super::Settings =
+            serde_json::from_value(serde_json::json!({"host":"127.0.0.1", "codec":"av1"})).unwrap();
+        assert!(!remote.is_local()); // Existing local Sunshine installations stay remote sources.
+        let mut odd = local;
+        odd.width = 1919;
+        assert!(odd.validate().is_err());
+        for target in ["picker", "windows/1234/42", "x11/abcd/42"] {
+            let settings = Settings {
+                host: format!("{LOCAL_WINDOW_PREFIX}{target}"),
+                ..Settings::default()
+            };
+            settings.validate().unwrap();
+            assert!(settings.is_local());
+            let decoded: Settings =
+                serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+            assert_eq!(decoded.window_target(), Some(target));
+        }
+        assert!(
+            Settings {
+                host: LOCAL_WINDOW_PREFIX.into(),
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
     use super::*;
     #[test]
     fn legacy_profile_binds_credentials_and_invalid_profile_is_reported() {
@@ -253,7 +321,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            Config::read(&path).unwrap().enrollment_origin.as_deref(),
+            Config::read(&path)
+                .unwrap()
+                .unwrap()
+                .enrollment_origin
+                .as_deref(),
             Some("https://watch.example.com")
         );
         std::fs::write(&path, b"incomplete profile").unwrap();

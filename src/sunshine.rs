@@ -30,6 +30,11 @@ pub struct Launch {
     pub key: String,
     pub iv: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Application {
+    pub id: u32,
+    pub title: String,
+}
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0; N];
     openssl::rand::rand_bytes(&mut b)?;
@@ -379,7 +384,7 @@ impl Sunshine {
             iv: hex::encode(iv),
         })
     }
-    async fn desktop_app(&self) -> Result<u32> {
+    pub async fn applications(&self) -> Result<Vec<Application>> {
         // App records include repeated elements; retain the XML rather than flattening.
         let server = self.server.as_ref().context("Pair with Sunshine first")?;
         let pkcs = openssl::pkcs12::Pkcs12::builder()
@@ -393,13 +398,14 @@ impl Sunshine {
             .identity(reqwest::Identity::from_pkcs12_der(&pkcs, "")?)
             .tls_certs_only([reqwest::Certificate::from_pem(&server.to_pem()?)?])
             .danger_accept_invalid_hostnames(true)
+            .tls_info(true)
             .build()?;
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
         } else {
             self.host.clone()
         };
-        let xml = client
+        let response = client
             .get(format!("https://{}:{}/applist", host, self.https_port))
             .query(&[
                 ("uniqueid", self.unique_id.clone()),
@@ -407,26 +413,66 @@ impl Sunshine {
             ])
             .send()
             .await?
-            .error_for_status()?
-            .text()
-            .await?;
-        let doc = roxmltree::Document::parse(&xml)?;
-        let mut apps = vec![];
-        for app in doc.descendants().filter(|n| n.has_tag_name("App")) {
-            let value = |name| {
-                app.children()
-                    .find(|n| n.has_tag_name(name))
-                    .and_then(|n| n.text())
-                    .unwrap_or("")
-            };
-            if let Ok(id) = value("ID").parse::<u32>() {
-                apps.push((id, value("AppTitle").to_string()));
-            }
+            .error_for_status()?;
+        let actual = response
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .and_then(|info| info.peer_certificate())
+            .context("Sunshine did not provide its TLS certificate")?;
+        ensure!(
+            openssl::memcmp::eq(actual, &server.to_der()?),
+            "Sunshine certificate changed; pair again"
+        );
+        let xml = response.text().await?;
+        parse_applications(&xml)
+    }
+
+    async fn desktop_app(&self) -> Result<u32> {
+        self.applications()
+            .await?
+            .into_iter()
+            .find(|app| app.title.eq_ignore_ascii_case("Desktop"))
+            .map(|app| app.id)
+            .context("No Desktop entry is configured in Sunshine; choose an application")
+    }
+}
+
+fn parse_applications(xml: &str) -> Result<Vec<Application>> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    ensure!(
+        root.attribute("status_code").unwrap_or("200") == "200",
+        "Sunshine rejected the application list"
+    );
+    let mut apps = vec![];
+    for app in doc.descendants().filter(|n| n.has_tag_name("App")) {
+        let value = |name| {
+            app.children()
+                .find(|n| n.has_tag_name(name))
+                .and_then(|n| n.text())
+                .unwrap_or("")
+        };
+        if let Ok(id) = value("ID").parse::<u32>() {
+            apps.push(Application {
+                id,
+                title: value("AppTitle").to_string(),
+            });
         }
-        apps.iter()
-            .find(|(_, name)| name.eq_ignore_ascii_case("Desktop"))
-            .or_else(|| apps.first())
-            .map(|(id, _)| *id)
-            .context("Sunshine has no applications configured")
+    }
+    Ok(apps)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn application_list_keeps_all_names_and_ids() {
+        let apps = super::parse_applications(r#"<root status_code="200"><App><ID>10</ID><AppTitle>Desktop</AppTitle></App><App><ID>20</ID><AppTitle>Game &amp; Tools</AppTitle></App><App><ID>30</ID><AppTitle>Steam</AppTitle></App></root>"#).unwrap();
+        assert_eq!(
+            apps.iter()
+                .map(|app| (app.id, app.title.as_str()))
+                .collect::<Vec<_>>(),
+            [(10, "Desktop"), (20, "Game & Tools"), (30, "Steam")]
+        );
+        assert!(super::parse_applications(r#"<root status_code="401"/>"#).is_err());
     }
 }

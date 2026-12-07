@@ -2,7 +2,10 @@
 
 use eframe::egui::{self, Color32, RichText, Vec2};
 use gameroom::{
-    model::{Config, Preset, Settings, generate_stream_password},
+    model::{
+        Config, LOCAL_CAPTURE_HOST, LOCAL_WINDOW_PREFIX, MAX_CAPTURE_DIMENSION, MAX_CAPTURE_FPS,
+        Preset, Settings, generate_stream_password,
+    },
     worker::{self, Command, ConnectionState, Event},
 };
 use std::{
@@ -15,9 +18,6 @@ mod theme;
 
 const MIN_HEIGHT: f32 = 190.0;
 const WINDOW_MARGIN: i8 = 22;
-const MAX_AUTO_HEIGHT: f32 = 680.0;
-const WINDOW_RESIZE_SECONDS: f32 = 0.14;
-const WINDOW_RESIZE_INTERVAL: Duration = Duration::from_millis(15);
 const VERSION: &str = match option_env!("GAMEROOM_VERSION") {
     Some(version) if !version.is_empty() => version,
     _ => env!("CARGO_PKG_VERSION"),
@@ -38,6 +38,8 @@ fn main() -> eframe::Result {
     if std::env::args().any(|arg| arg == "--smoke-test") {
         #[cfg(bundled_capture)]
         gameroom::capture::smoke_test().expect("Run bundled capture from the presenter executable");
+        #[cfg(bundled_local_capture)]
+        gameroom::local_capture::smoke_test().expect("Run bundled local capture helper");
         let config = Config::load().expect("Read smoke-test profile");
         config
             .settings
@@ -60,7 +62,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Gameroom")
-            .with_inner_size([740.0, 470.0])
+            .with_inner_size([740.0, 640.0])
             .with_min_inner_size([600.0, MIN_HEIGHT]),
         ..Default::default()
     };
@@ -101,19 +103,67 @@ enum Tab {
     Diagnostics,
 }
 
+struct DisplayMode {
+    width: u32,
+    height: u32,
+    refresh_millihertz: Option<u32>,
+}
+
+impl DisplayMode {
+    fn apply(self, settings: &mut Settings) {
+        if (1..=MAX_CAPTURE_DIMENSION).contains(&self.width)
+            && (1..=MAX_CAPTURE_DIMENSION).contains(&self.height)
+        {
+            settings.width = self.width;
+            settings.height = self.height;
+        }
+        if let Some(fps) = self
+            .refresh_millihertz
+            .map(|rate| rate.saturating_add(500) / 1000)
+            .filter(|&fps| fps > 0)
+        {
+            settings.fps = fps.min(MAX_CAPTURE_FPS);
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ApplicationSource {
+    Local,
+    Remote(String),
+}
+
+struct ApplicationPicker {
+    source: ApplicationSource,
+    anchor: egui::Rect,
+    layer: egui::LayerId,
+}
+
 struct Gameroom {
     config: Config,
     appearance: theme::Appearance,
     commands: Sender<Command>,
     events: Receiver<Event>,
     tab: Tab,
-    last_fit_height: Option<f32>,
-    next_resize_at: Option<f64>,
+    seed_display_settings: bool,
     connected: bool,
     connection_state: ConnectionState,
     live: bool,
     busy: bool,
     active_settings: Option<Settings>,
+    capture_codec: Option<String>,
+    room_id: Option<String>,
+    viewers: Option<Vec<String>>,
+    show_attendees: bool,
+    managed_name: Option<String>,
+    applications: Option<(String, Vec<gameroom::sunshine::Application>)>,
+    applications_loading: Option<String>,
+    windows: Option<gameroom::local_capture::WindowList>,
+    windows_loading: bool,
+    application_picker: Option<ApplicationPicker>,
+    selection_ready: bool,
+    selecting_source: bool,
+    selection_title: String,
     watch_url: String,
     link_code: String,
     pin: String,
@@ -133,16 +183,23 @@ struct Gameroom {
 
 impl Gameroom {
     fn new() -> Self {
-        let (config, load_error) = match Config::load() {
+        let (config, load_error) = match Config::load_saved() {
             Ok(config) => (config, None),
-            Err(error) => (Config::default(), Some(format!("Profile: {error:#}"))),
+            Err(error) => (None, Some(format!("Profile: {error:#}"))),
         };
+        let seed_display_settings = config.is_none();
+        let config = config.unwrap_or_default();
         #[cfg(bundled_capture)]
         let (commands, events) = worker::spawn_with_bundled_capture();
         #[cfg(not(bundled_capture))]
         let (commands, events) = worker::spawn();
-        let _ = commands.send(Command::CheckPairing(config.settings.host.clone()));
+        if !config.settings.is_local() {
+            let _ = commands.send(Command::CheckPairing(config.settings.host.clone()));
+        } else {
+            let _ = commands.send(Command::ListWindows);
+        }
         let mut app = Self::with_channels(config, commands, events);
+        app.seed_display_settings = seed_display_settings;
         if let Some(error) = load_error {
             app.notice = error;
         }
@@ -161,13 +218,25 @@ impl Gameroom {
             commands,
             events,
             tab: Tab::Stream,
-            last_fit_height: None,
-            next_resize_at: None,
+            seed_display_settings: false,
             connected: false,
             connection_state: ConnectionState::Disconnected,
             live: false,
             busy: false,
             active_settings: None,
+            capture_codec: None,
+            room_id: None,
+            viewers: None,
+            show_attendees: false,
+            managed_name: None,
+            applications: None,
+            applications_loading: None,
+            windows: None,
+            windows_loading: true,
+            application_picker: None,
+            selection_ready: false,
+            selecting_source: false,
+            selection_title: String::new(),
             watch_url: String::new(),
             link_code: String::new(),
             pin: "1234".into(),
@@ -219,6 +288,18 @@ impl Gameroom {
 
     fn action(&mut self, action: &str) {
         if action == "start" || action == "settings" {
+            if self.selecting_source {
+                self.notice = "Finish choosing a source before starting.".into();
+                return;
+            }
+            if self.config.settings.window_target() == Some("picker")
+                && !self.selection_ready
+                && !self.live
+            {
+                self.notice = "Choose a window in Capture before starting the stream.".into();
+                self.tab = Tab::Capture;
+                return;
+            }
             if !(1..=256).contains(&self.config.stream_password.len()) {
                 self.notice = "Set a stream password of 1 to 256 UTF-8 bytes".into();
                 return;
@@ -270,6 +351,59 @@ impl Gameroom {
     fn poll(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
+                Event::SourceSelected(result) => {
+                    let waiting = std::mem::take(&mut self.selecting_source);
+                    match result {
+                        Ok(_) if !waiting => continue,
+                        Ok(selection) => {
+                            self.selection_ready = true;
+                            self.config.settings.host = selection.host();
+                            self.selection_title = selection.title;
+                            self.application_picker = None;
+                            self.notice.clear();
+                            self.sync();
+                        }
+                        Err(error) => {
+                            self.selection_ready = false;
+                            self.notice = format!("Window selection: {error}");
+                        }
+                    }
+                }
+                Event::SourceConsumed => self.selection_ready = false,
+                Event::Applications { host, result } => {
+                    if self.applications_loading.as_deref() == Some(&host) {
+                        self.applications_loading = None;
+                    }
+                    if host == self.config.settings.host {
+                        match result {
+                            Ok(apps) => self.applications = Some((host, apps)),
+                            Err(error) => self.notice = format!("Applications: {error}"),
+                        }
+                    }
+                }
+                Event::Windows(result) => {
+                    self.windows_loading = false;
+                    match result {
+                        Ok(windows) => {
+                            let native = windows.picker;
+                            self.windows = Some(windows);
+                            if native
+                                && self
+                                    .application_picker
+                                    .as_ref()
+                                    .is_some_and(|picker| picker.source == ApplicationSource::Local)
+                            {
+                                self.application_picker = None;
+                                self.begin_source_selection();
+                            }
+                        }
+                        Err(error) => {
+                            if self.config.settings.is_local() {
+                                self.notice = format!("Windows: {error}");
+                            }
+                        }
+                    }
+                }
                 Event::Config(config) if self.enrolling => {
                     // Keep edits made while the worker was redeeming the token.
                     self.config.device_id = config.device_id;
@@ -280,6 +414,9 @@ impl Gameroom {
                     self.connect();
                 }
                 Event::Config(mut config) => {
+                    if let Some(name) = &self.managed_name {
+                        config.device_name = name.clone();
+                    }
                     config.theme = self.config.theme;
                     self.active_settings = Some(config.settings.clone());
                     self.app_id = config
@@ -290,9 +427,14 @@ impl Gameroom {
                     self.config = config;
                 }
                 Event::Connection(state) => {
+                    if state == ConnectionState::Disconnected {
+                        self.managed_name = None;
+                    }
                     self.connection_state = state;
                     self.connected = state == ConnectionState::Connected;
                     if !self.connected {
+                        self.room_id = None;
+                        self.viewers = None;
                         self.live = false;
                         self.busy = false;
                         self.active_settings = None;
@@ -308,6 +450,14 @@ impl Gameroom {
                     _ => {}
                 },
                 Event::Log(message) => {
+                    const AUDIO_NOTICE: &str = "System audio is unavailable. Capture will retry automatically; see Diagnostics.";
+                    if message == "Local capture audio: ready" {
+                        if self.notice == AUDIO_NOTICE {
+                            self.notice.clear();
+                        }
+                    } else if message.starts_with("Local capture audio:") {
+                        self.notice = AUDIO_NOTICE.into();
+                    }
                     if message.starts_with("Registration:") {
                         self.finish_enrollment();
                     }
@@ -341,9 +491,39 @@ impl Gameroom {
                     {
                         self.notice.clear();
                     }
+                    if host == self.config.settings.host && !self.config.settings.is_local() {
+                        self.applications_loading = Some(host.clone());
+                        self.send(Command::ListApplications(host.clone()));
+                    }
                     self.paired_host = Some(host);
                 }
+                Event::CaptureCodec(codec) => self.capture_codec = Some(codec),
                 Event::State(state) => {
+                    if let Some(locked) = state["name_locked"].as_bool() {
+                        if !locked {
+                            self.managed_name = None;
+                        } else if let Some(name) = state["name"]
+                            .as_str()
+                            .filter(|name| !name.trim().is_empty())
+                        {
+                            self.config.device_name = name.into();
+                            self.managed_name = Some(name.into());
+                        }
+                    }
+                    if state["type"] == "viewers" {
+                        self.update_viewers(&state);
+                        continue;
+                    }
+                    if matches!(
+                        state["status"].as_str(),
+                        Some("starting" | "restarting" | "live")
+                    ) && let Some(room) =
+                        state["room_id"].as_str().filter(|room| !room.is_empty())
+                        && self.room_id.as_deref() != Some(room)
+                    {
+                        self.room_id = Some(room.into());
+                        self.viewers = None;
+                    }
                     if let Some(status) = state.get("status").and_then(|v| v.as_str()) {
                         self.update_stream_status(status);
                     }
@@ -376,9 +556,34 @@ impl Gameroom {
         }
     }
 
+    fn update_viewers(&mut self, state: &serde_json::Value) {
+        if !self.connected || !(self.live || self.busy) {
+            return;
+        }
+        let Some(room) = self.room_id.as_deref() else {
+            return;
+        };
+        if state["room_id"].as_str() != Some(room) {
+            return;
+        }
+        // Replace the whole snapshot. Duplicate names are separate connections;
+        // a malformed message must not turn an unknown count into zero.
+        if let Some(viewers) = state["viewers"].as_array().and_then(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        }) {
+            self.viewers = Some(viewers);
+        }
+    }
+
     fn update_stream_status(&mut self, status: &str) {
         match status {
             "starting" | "restarting" => {
+                if !self.busy {
+                    self.capture_codec = None;
+                }
                 self.live = false;
                 self.busy = true;
             }
@@ -389,6 +594,9 @@ impl Gameroom {
                     .get_or_insert_with(|| self.config.settings.clone());
             }
             "stopped" | "idle" | "error" => {
+                self.room_id = None;
+                self.viewers = None;
+                self.capture_codec = None;
                 self.live = false;
                 self.busy = false;
                 self.active_settings = None;
@@ -411,12 +619,68 @@ impl Gameroom {
             ] {
                 ui.selectable_value(&mut self.tab, tab, title);
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let title = if self.show_attendees {
+                    "Hide attendee list"
+                } else {
+                    "View attendee list"
+                };
+                let toggle = ui
+                    .button(if self.show_attendees { "›" } else { "‹" })
+                    .on_hover_text(title);
+                toggle.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title)
+                });
+                if toggle.clicked() {
+                    self.show_attendees = !self.show_attendees;
+                }
+                if self.live || self.busy {
+                    let count = self.viewers.as_ref().map_or_else(
+                        || "— viewing".into(),
+                        |names| format!("{} viewing", names.len()),
+                    );
+                    ui.label(RichText::new(count).weak());
+                }
+            });
         });
         ui.separator();
     }
 
+    fn attendee_list(&self, ui: &mut egui::Ui) {
+        ui.heading("Attendees");
+        if let Some(viewers) = &self.viewers {
+            ui.label(RichText::new(format!("{} watching", viewers.len())).weak());
+            ui.separator();
+            if viewers.is_empty() {
+                ui.label(RichText::new("No one is watching yet.").weak());
+            } else {
+                let height = ui.text_style_height(&egui::TextStyle::Body);
+                egui::ScrollArea::vertical()
+                    .id_salt("attendee_names")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, height, viewers.len(), |ui, rows| {
+                        for row in rows {
+                            ui.add(egui::Label::new(&viewers[row]).truncate())
+                                .on_hover_text(&viewers[row]);
+                        }
+                    });
+            }
+        } else {
+            let message = if !self.connected {
+                "Connect to the relay to view attendees."
+            } else if self.live || self.busy {
+                "Viewer information unavailable."
+            } else {
+                "Start a stream to view attendees."
+            };
+            ui.label(RichText::new(message).weak());
+        }
+    }
+
     fn stream(&mut self, ui: &mut egui::Ui) {
         let password_ready = (1..=256).contains(&self.config.stream_password.len());
+        let source_ready = !self.selecting_source
+            && (self.config.settings.window_target() != Some("picker") || self.selection_ready);
         let streaming = self.live || self.busy;
         let (status, color) = if self.live {
             ("Live", ui.visuals().hyperlink_color)
@@ -448,7 +712,7 @@ impl Gameroom {
                     }
                 } else if ui
                     .add_enabled(
-                        self.connected && password_ready,
+                        self.connected && password_ready && source_ready,
                         self.appearance.primary("Start stream"),
                     )
                     .clicked()
@@ -466,6 +730,8 @@ impl Gameroom {
             ui.label(RichText::new(message).weak());
         } else if !password_ready && !streaming {
             ui.label(RichText::new("Set a stream password to start.").weak());
+        } else if !source_ready && !streaming {
+            ui.label(RichText::new("Choose a window in Capture before starting.").weak());
         }
 
         let settings = self
@@ -474,9 +740,31 @@ impl Gameroom {
             .filter(|_| streaming)
             .unwrap_or(&self.config.settings);
         ui.horizontal_wrapped(|ui| {
-            let source = match settings.app_id {
-                Some(id) => format!("App {id} ({})", settings.host),
-                None => format!("Desktop ({})", settings.host),
+            let source = if settings.is_local() {
+                if let Some(target) = settings.window_target() {
+                    self.windows
+                        .as_ref()
+                        .and_then(|list| list.windows.iter().find(|window| window.id == target))
+                        .map_or_else(
+                            || "Application window".into(),
+                            |window| window.title.clone(),
+                        )
+                } else {
+                    "Desktop (this computer)".into()
+                }
+            } else {
+                match settings.app_id {
+                    Some(id) => self
+                        .applications
+                        .as_ref()
+                        .filter(|(host, _)| host == &settings.host)
+                        .and_then(|(_, apps)| apps.iter().find(|app| app.id == id))
+                        .map_or_else(
+                            || format!("App {id} ({})", settings.host),
+                            |app| app.title.clone(),
+                        ),
+                    None => format!("Desktop ({})", settings.host),
+                }
             };
             for (title, value) in [
                 ("Source", source),
@@ -489,7 +777,15 @@ impl Gameroom {
                     "Bitrate",
                     format!("{} Mbps", settings.bitrate as f64 / 1000.0),
                 ),
-                ("Codec", codec_name(&settings.codec).into()),
+                (
+                    "Codec",
+                    codec_name(if streaming {
+                        self.capture_codec.as_deref().unwrap_or(&settings.codec)
+                    } else {
+                        &settings.codec
+                    })
+                    .into(),
+                ),
             ] {
                 ui.vertical(|ui| {
                     label(ui, title);
@@ -506,7 +802,6 @@ impl Gameroom {
                 if ui.add(self.appearance.primary("Copy link")).clicked() {
                     self.copy(ui, self.watch_url.clone(), "Link copied.");
                 }
-                ui.hyperlink_to("Open player", &self.watch_url);
             });
         }
         self.password(ui);
@@ -626,39 +921,73 @@ impl Gameroom {
                 .app_id
                 .map(|id| id.to_string())
                 .unwrap_or_default();
-            if previous_host != self.config.settings.host {
+            if previous_host != self.config.settings.host && !self.config.settings.is_local() {
                 self.send(Command::CheckPairing(self.config.settings.host.clone()));
             }
             self.sync();
         }
     }
 
-    fn capture(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Sunshine");
-        label(ui, "Host address");
-        if ui
-            .add(egui::TextEdit::singleline(&mut self.config.settings.host).desired_width(280.0))
-            .lost_focus()
-            && !self.config.settings.host.trim().is_empty()
-        {
-            self.send(Command::CheckPairing(self.config.settings.host.clone()));
-        }
-        let paired = self.paired_host.as_deref() == Some(self.config.settings.host.as_str());
-        if paired {
-            ui.label(RichText::new("Paired").color(ui.visuals().hyperlink_color));
-        } else {
-            self.pairing_controls(ui, "Pair with Sunshine");
-        }
-        egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
-            if paired {
-                self.pairing_controls(ui, "Pair again");
+    fn capture(
+        &mut self,
+        ui: &mut egui::Ui,
+        current_display: impl FnOnce() -> Option<DisplayMode>,
+    ) {
+        ui.heading("Source");
+        let mut local = self.config.settings.is_local();
+        let mut choose_local = None;
+        ui.horizontal(|ui| {
+            let response = ui.selectable_value(&mut local, true, "This computer");
+            if response.clicked() {
+                choose_local = Some(response);
             }
-            field(ui, "Application ID", &mut self.app_id, "Desktop");
-            self.config.settings.app_id = self.app_id.parse().ok();
+            ui.selectable_value(&mut local, false, "Remote Sunshine");
         });
+        self.select_local_source(local);
+        if let Some(response) = choose_local {
+            self.open_application_picker(ApplicationSource::Local, &response);
+        }
+        if local {
+            self.local_source_picker(ui);
+        } else {
+            label(ui, "Host address");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.config.settings.host).desired_width(280.0),
+                )
+                .lost_focus()
+                && !self.config.settings.host.trim().is_empty()
+            {
+                self.config.sunshine_host = self.config.settings.host.clone();
+                self.send(Command::CheckPairing(self.config.settings.host.clone()));
+            }
+            let paired = self.paired_host.as_deref() == Some(self.config.settings.host.as_str());
+            if paired {
+                ui.label(RichText::new("Paired").color(ui.visuals().hyperlink_color));
+                self.remote_application_picker(ui);
+            } else {
+                self.pairing_controls(ui, "Pair with Sunshine");
+            }
+            egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
+                if paired {
+                    self.pairing_controls(ui, "Pair again");
+                }
+                field(ui, "Application ID", &mut self.app_id, "Desktop");
+                self.config.settings.app_id = self.app_id.parse().ok();
+            });
+        }
 
         ui.separator();
-        ui.heading("Video");
+        ui.horizontal(|ui| {
+            ui.heading("Video");
+            if ui.button("Match display").clicked() {
+                if let Some(mode) = current_display() {
+                    mode.apply(&mut self.config.settings);
+                } else {
+                    self.notice = "Could not read the current display mode.".into();
+                }
+            }
+        });
         self.quality(ui);
         if self.live && self.active_settings.as_ref() != Some(&self.config.settings) {
             ui.horizontal_wrapped(|ui| {
@@ -670,6 +999,281 @@ impl Gameroom {
         }
         ui.separator();
         egui::CollapsingHeader::new("Manage presets").show(ui, |ui| self.manage_presets(ui));
+    }
+
+    fn select_local_source(&mut self, local: bool) {
+        if local == self.config.settings.is_local() {
+            return;
+        }
+        self.discard_window();
+        if local {
+            self.config.sunshine_host = self.config.settings.host.clone();
+            self.config.settings.host = LOCAL_CAPTURE_HOST.into();
+        } else {
+            self.config.settings.host = self.config.sunshine_host.clone();
+            self.send(Command::CheckPairing(self.config.settings.host.clone()));
+        }
+        self.sync();
+    }
+
+    fn local_source_picker(&mut self, ui: &mut egui::Ui) {
+        let title = match self.config.settings.window_target() {
+            None => "Desktop".to_owned(),
+            Some("picker") if !self.selection_title.is_empty() => self.selection_title.clone(),
+            Some("picker") if self.selection_ready || self.live => "Selected source".into(),
+            Some(target) => self
+                .windows
+                .as_ref()
+                .and_then(|list| list.windows.iter().find(|window| window.id == target))
+                .map_or_else(|| "Choose a window".into(), |window| window.title.clone()),
+        };
+        ui.add(egui::Label::new(title).truncate());
+        if self.config.settings.window_target() == Some("picker") {
+            ui.label(if self.selection_ready {
+                "Ready to stream."
+            } else if self.live {
+                "Sharing the selected source."
+            } else {
+                "Choose a window before starting the stream."
+            });
+        }
+        if self.selecting_source {
+            ui.horizontal(|ui| {
+                ui.label("Choose a screen or window in the desktop dialog…");
+                if ui.button("Cancel").clicked() {
+                    self.discard_window();
+                }
+            });
+        }
+        ui.label(RichText::new("Audio: system output").weak());
+    }
+
+    fn remote_application_picker(&mut self, ui: &mut egui::Ui) {
+        label(ui, "Application");
+        let title = self
+            .applications
+            .as_ref()
+            .filter(|(host, _)| host == &self.config.settings.host)
+            .and_then(|(_, apps)| {
+                apps.iter().find(|app| {
+                    self.config.settings.app_id.map_or_else(
+                        || app.title.eq_ignore_ascii_case("Desktop"),
+                        |id| app.id == id,
+                    )
+                })
+            })
+            .map_or_else(|| "Choose an application".into(), |app| app.title.clone());
+        self.application_button(
+            ui,
+            &title,
+            ApplicationSource::Remote(self.config.settings.host.clone()),
+        );
+    }
+
+    fn application_button(&mut self, ui: &mut egui::Ui, title: &str, source: ApplicationSource) {
+        let response = ui
+            .add_sized(
+                [ui.available_width().min(360.0), 32.0],
+                egui::Button::new(title).right_text("  ").truncate(),
+            )
+            .on_hover_text(title);
+        let arrow = response.rect.right_center() - egui::vec2(15.0, 0.0);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                arrow + egui::vec2(-4.0, -2.0),
+                arrow + egui::vec2(4.0, -2.0),
+                arrow + egui::vec2(0.0, 3.0),
+            ],
+            ui.visuals().text_color(),
+            egui::Stroke::NONE,
+        ));
+        if response.clicked() {
+            self.open_application_picker(source, &response);
+        }
+    }
+
+    fn open_application_picker(&mut self, source: ApplicationSource, response: &egui::Response) {
+        if source == ApplicationSource::Local
+            && self.windows.as_ref().is_some_and(|list| list.picker)
+        {
+            self.begin_source_selection();
+            return;
+        }
+        self.refresh_applications(&source);
+        self.application_picker = Some(ApplicationPicker {
+            source,
+            anchor: response.rect,
+            layer: response.layer_id,
+        });
+    }
+
+    fn begin_source_selection(&mut self) {
+        self.discard_window();
+        self.selecting_source = self.send(Command::SelectSource);
+        self.notice.clear();
+    }
+
+    fn discard_window(&mut self) {
+        if self.selection_ready || self.selecting_source {
+            self.send(Command::DiscardSource);
+        }
+        self.selection_ready = false;
+        self.selecting_source = false;
+    }
+
+    fn refresh_applications(&mut self, source: &ApplicationSource) {
+        match source {
+            ApplicationSource::Local => {
+                self.windows_loading = true;
+                self.send(Command::ListWindows);
+            }
+            ApplicationSource::Remote(host) => {
+                self.applications_loading = Some(host.clone());
+                self.send(Command::ListApplications(host.clone()));
+            }
+        }
+    }
+
+    fn application_dialog(&mut self, ctx: &egui::Context) {
+        let Some(picker) = self.application_picker.take() else {
+            return;
+        };
+        if matches!(&picker.source, ApplicationSource::Remote(host) if host != &self.config.settings.host)
+            || (picker.source == ApplicationSource::Local && !self.config.settings.is_local())
+        {
+            return;
+        }
+        if picker.source == ApplicationSource::Local && self.windows.is_none() {
+            self.application_picker = Some(picker);
+            return;
+        }
+        let mut choices: Vec<(String, String)> = match &picker.source {
+            ApplicationSource::Local => {
+                let mut choices = vec![(LOCAL_CAPTURE_HOST.into(), "Desktop".into())];
+                if let Some(list) = &self.windows {
+                    if list.picker {
+                        choices.push((
+                            format!("{LOCAL_WINDOW_PREFIX}picker"),
+                            "Application window".into(),
+                        ));
+                    } else {
+                        choices.extend(list.windows.iter().map(|window| {
+                            (
+                                format!("{LOCAL_WINDOW_PREFIX}{}", window.id),
+                                window.title.clone(),
+                            )
+                        }));
+                    }
+                }
+                choices
+            }
+            ApplicationSource::Remote(host) => self
+                .applications
+                .as_ref()
+                .filter(|(loaded, _)| loaded == host)
+                .map(|(_, apps)| {
+                    apps.iter()
+                        .map(|app| {
+                            (
+                                if app.title.eq_ignore_ascii_case("Desktop") {
+                                    String::new()
+                                } else {
+                                    app.id.to_string()
+                                },
+                                app.title.clone(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        choices.sort_by_cached_key(|(_, title)| (title != "Desktop", title.to_lowercase()));
+        let selected = match &picker.source {
+            ApplicationSource::Local => self.config.settings.host.clone(),
+            ApplicationSource::Remote(_) => self.app_id.clone(),
+        };
+        let loading = match &picker.source {
+            ApplicationSource::Local => self.windows_loading,
+            ApplicationSource::Remote(host) => self.applications_loading.as_ref() == Some(host),
+        };
+        let mut chosen = None;
+        let mut refresh = false;
+        let mut open = true;
+        let width = ctx.content_rect().width().min(440.0) - 32.0;
+        egui::Popup::new(
+            egui::Id::unique("application_picker"),
+            ctx.clone(),
+            picker.anchor,
+            picker.layer,
+        )
+        .open_bool(&mut open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(width)
+        .show(|ui| {
+            ui.set_width(width);
+            egui::ScrollArea::vertical()
+                .id_salt("application_rows")
+                .max_height(300.0)
+                .show_rows(ui, 32.0, choices.len(), |ui, rows| {
+                    for row in rows {
+                        let (id, title) = &choices[row];
+                        if ui
+                            .add(
+                                egui::Button::new(())
+                                    .left_text(title)
+                                    .selected(*id == selected)
+                                    .truncate()
+                                    .min_size(Vec2::new(ui.available_width(), 32.0)),
+                            )
+                            .on_hover_text(title)
+                            .clicked()
+                        {
+                            chosen = Some(id.clone());
+                        }
+                    }
+                    if choices.is_empty() {
+                        ui.label(if loading {
+                            "Loading applications…"
+                        } else {
+                            "No applications found."
+                        });
+                    }
+                });
+            ui.separator();
+            refresh = ui
+                .add_enabled(
+                    !loading,
+                    egui::Button::new(if loading { "Refreshing…" } else { "Refresh" }),
+                )
+                .clicked();
+        });
+        if refresh {
+            self.refresh_applications(&picker.source);
+        }
+        if !open {
+            return;
+        }
+        if let Some(id) = chosen {
+            match picker.source {
+                ApplicationSource::Local if id == format!("{LOCAL_WINDOW_PREFIX}picker") => {
+                    self.begin_source_selection();
+                    return;
+                }
+                ApplicationSource::Local => {
+                    self.discard_window();
+                    self.config.settings.host = id;
+                    self.sync();
+                    return;
+                }
+                ApplicationSource::Remote(_) => {
+                    self.config.settings.app_id = id.parse().ok();
+                    self.app_id = id;
+                    self.sync();
+                    return;
+                }
+            }
+        }
+        self.application_picker = Some(picker);
     }
 
     fn pairing_controls(&mut self, ui: &mut egui::Ui, title: &str) {
@@ -765,13 +1369,13 @@ impl Gameroom {
                 ui.label("Width");
                 ui.add(
                     egui::DragValue::new(&mut settings.width)
-                        .range(1..=8192)
+                        .range(1..=MAX_CAPTURE_DIMENSION)
                         .suffix(" px"),
                 );
                 ui.label("Height");
                 ui.add(
                     egui::DragValue::new(&mut settings.height)
-                        .range(1..=8192)
+                        .range(1..=MAX_CAPTURE_DIMENSION)
                         .suffix(" px"),
                 );
             });
@@ -835,11 +1439,16 @@ impl Gameroom {
         let editable = disconnected && !self.enrolling;
         ui.columns_const(|[name, token]| {
             label(name, "Name");
-            name.add(
+            name.add_enabled(
+                self.managed_name.is_none(),
                 egui::TextEdit::singleline(&mut self.config.device_name)
                     .desired_width(f32::INFINITY)
                     .interactive(editable),
-            );
+            )
+            .on_disabled_hover_text("This name is managed by Discord.");
+            if self.managed_name.is_some() {
+                label(name, "From Discord");
+            }
             label(token, "Token");
             token.add(
                 egui::TextEdit::singleline(&mut self.enrollment_token)
@@ -981,108 +1590,87 @@ impl Gameroom {
         }
     }
 
-    fn draw(&mut self, ui: &mut egui::Ui) {
+    fn draw(&mut self, ui: &mut egui::Ui, current_display: impl Fn() -> Option<DisplayMode>) {
+        if std::mem::take(&mut self.seed_display_settings)
+            && let Some(mode) = current_display()
+        {
+            mode.apply(&mut self.config.settings);
+        }
         let frame = egui::Frame::central_panel(ui.style()).inner_margin(WINDOW_MARGIN);
-        let content_height = egui::CentralPanel::default()
-            .frame(frame)
-            .show(ui, |ui| {
-                let top = ui.next_widget_position().y;
-                self.header(ui);
-                let scroll = egui::ScrollArea::vertical()
-                    .id_salt(self.tab as u8)
-                    .min_scrolled_height(0.0)
-                    .stick_to_bottom(self.tab == Tab::Diagnostics)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        match self.tab {
-                            Tab::Stream => self.stream(ui),
-                            Tab::Capture => self.capture(ui),
-                            Tab::Settings => self.settings(ui),
-                            Tab::Diagnostics => self.diagnostics(ui),
-                        }
-                        if !self.notice.is_empty() {
-                            ui.separator();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(&self.notice).color(ui.visuals().warn_fg_color),
-                                );
-                                if ui.small_button("Dismiss").clicked() {
-                                    self.notice.clear();
-                                }
-                            });
-                        }
-                    });
-                scroll.inner_rect.top() - top
-                    + scroll.content_size.y
-                    + 2.0 * f32::from(WINDOW_MARGIN)
-            })
-            .inner;
-        self.fit_window_height(ui.ctx(), content_height);
-    }
-
-    fn fit_window_height(&mut self, ctx: &egui::Context, content_height: f32) {
-        let (size, time, monitor_height, system_sized) = ctx.input(|input| {
-            let viewport = input.viewport();
-            (
-                input.viewport_rect().size(),
-                input.time,
-                viewport.monitor_size.map(|size| size.y),
-                viewport.maximized == Some(true)
-                    || viewport.fullscreen == Some(true)
-                    || viewport.minimized == Some(true),
-            )
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            self.header(ui);
+            let mut expanded = self.show_attendees;
+            egui::Panel::right("attendee_drawer")
+                .default_size(200.0)
+                .size_range(140.0..=240.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin {
+                        left: 16,
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                    }),
+                )
+                .show_collapsible(ui, &mut expanded, |ui| self.attendee_list(ui));
+            self.show_attendees = expanded;
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: if expanded { 12 } else { 0 },
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(self.tab as u8)
+                        .auto_shrink([false, false])
+                        .min_scrolled_height(0.0)
+                        .stick_to_bottom(self.tab == Tab::Diagnostics)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match self.tab {
+                                Tab::Stream => self.stream(ui),
+                                Tab::Capture => self.capture(ui, &current_display),
+                                Tab::Settings => self.settings(ui),
+                                Tab::Diagnostics => self.diagnostics(ui),
+                            }
+                            if !self.notice.is_empty() {
+                                ui.separator();
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&self.notice)
+                                            .color(ui.visuals().warn_fg_color),
+                                    );
+                                    if ui.small_button("Dismiss").clicked() {
+                                        self.notice.clear();
+                                    }
+                                });
+                            }
+                        });
+                });
         });
-        if system_sized {
-            self.next_resize_at = None;
-            return;
-        }
-        // Leave room for window decorations and system UI on small displays.
-        let max_height = monitor_height
-            .map_or(MAX_AUTO_HEIGHT, |height| height - 80.0)
-            .clamp(MIN_HEIGHT, MAX_AUTO_HEIGHT);
-        let measured = content_height.ceil().clamp(MIN_HEIGHT, max_height);
-        // Fit on content changes so idle repaints leave a user-resized window alone.
-        let animation_id = egui::Id::unique("window height");
-        let height = if let Some(previous) = self.last_fit_height {
-            let target = if (previous - measured).abs() >= 2.0 {
-                measured
-            } else {
-                previous
-            };
-            self.last_fit_height = Some(target);
-            if let Some(next) = self.next_resize_at {
-                // Native resize events can trigger redraws before another resize is due.
-                if time < next {
-                    ctx.request_repaint_after(Duration::from_secs_f64(next - time));
-                    return;
-                }
-            } else {
-                if target == previous {
-                    return;
-                }
-                // Start at the native height, which can differ after a manual resize.
-                ctx.animate_value_with_time(animation_id, size.y, 0.0);
-            }
-            let height = ctx.animate_value_with_time(animation_id, target, WINDOW_RESIZE_SECONDS);
-            self.next_resize_at =
-                (height != target).then(|| time + WINDOW_RESIZE_INTERVAL.as_secs_f64());
-            height.round()
-        } else {
-            self.last_fit_height = Some(measured);
-            measured
-        };
-        if (size.y - height).abs() >= 1.0 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(size.x, height)));
-        }
+        self.application_dialog(ui.ctx());
     }
 }
 
 impl eframe::App for Gameroom {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.poll();
         self.appearance.update(ui.ctx(), self.config.theme);
         ui.ctx().request_repaint_after(Duration::from_millis(100));
-        self.draw(ui);
+        self.draw(ui, || {
+            let window = frame.winit_window()?;
+            let monitor = window
+                .current_monitor()
+                .or_else(|| window.primary_monitor())?;
+            let size = monitor.size();
+            Some(DisplayMode {
+                width: size.width,
+                height: size.height,
+                refresh_millihertz: monitor.refresh_rate_millihertz(),
+            })
+        });
         if let Some(frames) = &mut self.smoke_frames {
             *frames += 1;
             if *frames == 10 {
@@ -1166,7 +1754,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| client.draw(ui),
+            |ui| client.draw(ui, || None),
         );
         output.textures_delta.clear();
         output
@@ -1176,6 +1764,7 @@ mod tests {
         output
             .shapes
             .iter()
+            .rev()
             .find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == label => {
                     Some(text.pos + text.galley.rect.center().to_vec2())
@@ -1199,6 +1788,38 @@ mod tests {
             vec![egui::Event::PointerMoved(pos), button(true)],
         );
         stream_frame(ctx, client, vec![button(false)])
+    }
+
+    #[test]
+    fn new_capture_settings_use_display_mode_once_and_saved_settings_stay_selected() {
+        let ctx = egui::Context::default();
+        let (mut client, _) = client();
+        let refresh = |client: &mut Gameroom, width, height, refresh_millihertz| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                client.draw(ui, || {
+                    Some(DisplayMode {
+                        width,
+                        height,
+                        refresh_millihertz,
+                    })
+                });
+            });
+            output.textures_delta.clear();
+        };
+        client.seed_display_settings = true;
+        refresh(&mut client, 2560, 1600, Some(119_980));
+        let actual = &client.config.settings;
+        assert_eq!((actual.width, actual.height, actual.fps), (2560, 1600, 120));
+
+        let saved = Settings {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            ..Settings::default()
+        };
+        client.config.settings = saved.clone();
+        refresh(&mut client, 3840, 2400, Some(60_000));
+        assert_eq!(client.config.settings, saved);
     }
 
     #[test]
@@ -1306,7 +1927,10 @@ mod tests {
         assert!(!client.config.enrolled_for_selected_server());
         client.enrollment_token = "first-token".into();
         click(&ctx, &mut client, "Connect");
-        let Command::Enroll { enrollment_token, .. } = receive_commands.try_recv().unwrap() else {
+        let Command::Enroll {
+            enrollment_token, ..
+        } = receive_commands.try_recv().unwrap()
+        else {
             panic!("A new presenter must enroll on Connect");
         };
         assert_eq!(enrollment_token, "first-token");
@@ -1410,69 +2034,493 @@ mod tests {
     }
 
     #[test]
-    fn window_fits_tab_and_form_changes_without_reasserting_height_on_redraw() {
+    fn tab_and_form_changes_leave_the_native_window_size_alone() {
         let ctx = egui::Context::default();
         style(&ctx);
         let (mut client, _) = client();
-        let frame = |size: Vec2, maximized| {
-            let mut input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                ..Default::default()
-            };
-            let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
-            viewport.monitor_size = Some(Vec2::new(900.0, 700.0));
-            viewport.maximized = Some(maximized);
-            input
+        let assert_stable = |output: &egui::FullOutput| {
+            assert!(
+                output.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .iter()
+                    .all(|command| !matches!(command, egui::ViewportCommand::InnerSize(_)))
+            );
         };
-        let requested_size = |client: &mut Gameroom, input| {
-            let mut output = ctx.run_ui(input, |ui| client.draw(ui));
-            output.textures_delta.clear();
+        assert_stable(&stream_frame(&ctx, &mut client, vec![]));
+        for control in [
+            "Set password",
+            "Cancel",
+            "Capture",
+            "Remote Sunshine",
+            "Advanced",
+        ] {
+            assert_stable(&click(&ctx, &mut client, control));
+            for _ in 0..15 {
+                assert_stable(&stream_frame(&ctx, &mut client, vec![]));
+            }
+        }
+        client.logs.extend((0..120).map(|i| format!("Event {i}")));
+        assert_stable(&click(&ctx, &mut client, "Diagnostics"));
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        assert_stable(&output);
+        assert!(text_position(&output, "Event 119").y < 640.0);
+    }
+
+    #[test]
+    fn switching_capture_sources_keeps_the_remote_host_and_pairing() {
+        let (mut client, _) = client();
+        assert!(client.config.settings.is_local());
+        client.config.sunshine_host = "gaming-pc".into();
+        client.select_local_source(false);
+        assert_eq!(client.config.settings.host, "gaming-pc");
+        client.paired_host = Some("gaming-pc".into());
+        client.select_local_source(true);
+        assert!(client.config.settings.is_local());
+        client.select_local_source(false);
+        assert_eq!(client.config.settings.host, "gaming-pc");
+        assert_eq!(client.paired_host.as_deref(), Some("gaming-pc"));
+    }
+
+    #[test]
+    fn local_picker_selects_a_running_window_and_can_return_to_desktop() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (mut client, events) = client();
+        client.tab = Tab::Capture;
+        events
+            .send(Event::Windows(Ok(gameroom::local_capture::WindowList {
+                picker: false,
+                windows: vec![gameroom::local_capture::CaptureWindow {
+                    id: "x11/abcd/42".into(),
+                    title: "Already running game".into(),
+                }],
+            })))
+            .unwrap();
+        client.poll();
+        assert_eq!(client.config.settings.host, LOCAL_CAPTURE_HOST);
+        click(&ctx, &mut client, "This computer");
+        assert!(client.application_picker.is_some());
+        assert_eq!(client.config.settings.host, LOCAL_CAPTURE_HOST);
+        click(&ctx, &mut client, "Already running game");
+        assert_eq!(client.config.settings.window_target(), Some("x11/abcd/42"));
+        client.config.settings.validate().unwrap();
+        click(&ctx, &mut client, "This computer");
+        click(&ctx, &mut client, "Desktop");
+        assert_eq!(client.config.settings.host, LOCAL_CAPTURE_HOST);
+    }
+
+    #[test]
+    fn remote_application_list_uses_server_ids_and_ignores_an_old_host() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (mut client, events) = client();
+        client.tab = Tab::Capture;
+        client.config.settings.host = "remote-pc".into();
+        client.paired_host = Some("remote-pc".into());
+        events
+            .send(Event::Applications {
+                host: "remote-pc".into(),
+                result: Ok(vec![
+                    gameroom::sunshine::Application {
+                        id: 11,
+                        title: "Desktop".into(),
+                    },
+                    gameroom::sunshine::Application {
+                        id: 22,
+                        title: "Steam".into(),
+                    },
+                ]),
+            })
+            .unwrap();
+        events
+            .send(Event::Applications {
+                host: "old-pc".into(),
+                result: Ok(vec![]),
+            })
+            .unwrap();
+        client.poll();
+        click(&ctx, &mut client, "Desktop");
+        click(&ctx, &mut client, "Steam");
+        assert_eq!(client.config.settings.app_id, Some(22));
+        assert_eq!(client.app_id, "22");
+        click(&ctx, &mut client, "Steam");
+        click(&ctx, &mut client, "Desktop");
+        assert_eq!(client.config.settings.app_id, None);
+    }
+
+    #[test]
+    fn wayland_opens_selection_before_start_and_waits_for_permission() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (commands, sent) = std::sync::mpsc::channel();
+        let (events, received) = std::sync::mpsc::channel();
+        let mut client = Gameroom::with_channels(Config::default(), commands, received);
+        client.tab = Tab::Capture;
+        events
+            .send(Event::Windows(Ok(gameroom::local_capture::WindowList {
+                picker: true,
+                windows: vec![],
+            })))
+            .unwrap();
+        client.poll();
+        click(&ctx, &mut client, "This computer");
+        assert!(client.application_picker.is_none());
+        assert!(client.selecting_source);
+        assert!(!client.selection_ready);
+        assert_eq!(client.config.settings.host, LOCAL_CAPTURE_HOST);
+        let commands: Vec<_> = sent.try_iter().collect();
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, Command::SelectSource))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, Command::Action { .. }))
+        );
+        events
+            .send(Event::SourceSelected(Ok(
+                gameroom::local_capture::Selection {
+                    selected: "window".into(),
+                    title: String::new(),
+                },
+            )))
+            .unwrap();
+        client.poll();
+        assert!(client.selection_ready);
+        assert_eq!(client.config.settings.window_target(), Some("picker"));
+        assert!(client.application_picker.is_none());
+        events.send(Event::SourceConsumed).unwrap();
+        client.poll();
+        client.action("start");
+        assert!(client.notice.starts_with("Choose a window"));
+        assert!(
+            !sent
+                .try_iter()
+                .any(|command| matches!(command, Command::Action { .. }))
+        );
+        client.tab = Tab::Capture;
+        click(&ctx, &mut client, "This computer");
+        click(&ctx, &mut client, "Cancel");
+        assert!(!client.selecting_source);
+        assert!(
+            sent.try_iter()
+                .any(|command| matches!(command, Command::DiscardSource))
+        );
+        events
+            .send(Event::SourceSelected(Ok(
+                gameroom::local_capture::Selection {
+                    selected: "window".into(),
+                    title: String::new(),
+                },
+            )))
+            .unwrap();
+        client.poll();
+        assert!(!client.selection_ready);
+        client.windows = None;
+        click(&ctx, &mut client, "This computer");
+        assert!(client.application_picker.is_some());
+        events
+            .send(Event::Windows(Ok(gameroom::local_capture::WindowList {
+                picker: true,
+                windows: vec![],
+            })))
+            .unwrap();
+        client.poll();
+        assert!(client.application_picker.is_none());
+        assert!(client.selecting_source);
+        events
+            .send(Event::SourceSelected(Ok(
+                gameroom::local_capture::Selection {
+                    selected: "desktop".into(),
+                    title: String::new(),
+                },
+            )))
+            .unwrap();
+        client.poll();
+        assert_eq!(client.config.settings.host, LOCAL_CAPTURE_HOST);
+        assert!(client.selection_ready);
+    }
+
+    #[test]
+    fn application_menu_scrolls_through_a_large_window_list() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (mut client, events) = client();
+        client.tab = Tab::Capture;
+        events
+            .send(Event::Windows(Ok(gameroom::local_capture::WindowList {
+                picker: false,
+                windows: (0..1000)
+                    .map(|id| gameroom::local_capture::CaptureWindow {
+                        id: format!("x11/{id:x}/42"),
+                        title: format!("Running application {id:04}"),
+                    })
+                    .collect(),
+            })))
+            .unwrap();
+        client.poll();
+        click(&ctx, &mut client, "This computer");
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        let pos = text_position(&output, "Running application 0000");
+        stream_frame(
+            &ctx,
+            &mut client,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    delta: egui::vec2(0.0, -50000.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..30 {
+            stream_frame(&ctx, &mut client, vec![]);
+        }
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        assert!(text_position(&output, "Running application 0999").y < 640.0);
+        click(&ctx, &mut client, "Running application 0999");
+        assert_eq!(client.config.settings.window_target(), Some("x11/3e7/42"));
+        assert!(client.application_picker.is_none());
+    }
+
+    #[test]
+    fn viewer_snapshots_follow_room_and_connection_lifecycle() {
+        let (mut client, events) = client();
+        let send = |value| events.send(Event::State(value)).unwrap();
+        events
+            .send(Event::Connection(ConnectionState::Connected))
+            .unwrap();
+        send(serde_json::json!({"type":"state","room_id":"one","status":"live"}));
+        client.poll();
+        assert_eq!(client.viewers, None); // An older server must not imply zero viewers.
+        send(
+            serde_json::json!({"type":"viewers","room_id":"one","viewers":["Alice","Bob","Alice"]}),
+        );
+        client.poll();
+        assert_eq!(client.viewers.as_ref().unwrap(), &["Alice", "Bob", "Alice"]);
+        send(serde_json::json!({"type":"state","room_id":"one","status":"starting"}));
+        client.poll();
+        assert_eq!(client.viewers.as_ref().unwrap().len(), 3); // Capture restart retains viewers.
+        send(serde_json::json!({"type":"viewers","room_id":"old","viewers":["Wrong room"]}));
+        send(serde_json::json!({"type":"viewers","room_id":"one","viewers":[42]}));
+        client.poll();
+        assert_eq!(client.viewers.as_ref().unwrap().len(), 3);
+        send(serde_json::json!({"type":"viewers","room_id":"one","viewers":[]}));
+        client.poll();
+        assert_eq!(client.viewers, Some(vec![]));
+        send(serde_json::json!({"type":"state","room_id":"two","status":"live"}));
+        client.poll();
+        assert_eq!(client.viewers, None);
+        send(serde_json::json!({"type":"viewers","room_id":"two","viewers":["New room"]}));
+        events
+            .send(Event::Connection(ConnectionState::Reconnecting))
+            .unwrap();
+        client.poll();
+        assert_eq!(client.room_id, None);
+        assert_eq!(client.viewers, None);
+        send(serde_json::json!({"type":"viewers","room_id":"two","viewers":["Stale"]}));
+        client.poll();
+        assert_eq!(client.viewers, None);
+        events
+            .send(Event::Connection(ConnectionState::Connected))
+            .unwrap();
+        send(serde_json::json!({"type":"state","room_id":"two","status":"live"}));
+        send(serde_json::json!({"type":"viewers","room_id":"two","viewers":["Restored"]}));
+        client.poll();
+        assert_eq!(client.viewers.as_ref().unwrap(), &["Restored"]);
+        send(serde_json::json!({"type":"state","room_id":"two","status":"stopped"}));
+        client.poll();
+        assert_eq!(client.room_id, None);
+        assert_eq!(client.viewers, None);
+    }
+
+    #[test]
+    fn discord_presenter_name_is_applied_before_connect_and_survives_capture_updates() {
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (events, receive) = std::sync::mpsc::channel();
+        let mut client = Gameroom::with_channels(Config::default(), commands, receive);
+        client.enrolling = true;
+        events.send(Event::State(serde_json::json!({"type":"presenter_name","name":"discord_user","name_locked":true}))).unwrap();
+        let mut enrolled = client.config.clone();
+        enrolled.device_id = "device".into();
+        enrolled.device_token = "test-token".into();
+        events.send(Event::Config(enrolled.clone())).unwrap();
+        client.poll();
+        assert_eq!(client.managed_name.as_deref(), Some("discord_user"));
+        assert_eq!(client.config.device_name, "discord_user");
+        assert!(
+            matches!(requests.recv().unwrap(), Command::Connect(config) if config.device_name == "discord_user")
+        );
+        events.send(Event::Config(enrolled)).unwrap();
+        client.poll();
+        assert_eq!(client.config.device_name, "discord_user");
+
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        text_position(&output, "From Discord");
+        click(&ctx, &mut client, "discord_user");
+        stream_frame(
+            &ctx,
+            &mut client,
+            vec![egui::Event::Text("cannot edit".into())],
+        );
+        assert_eq!(client.config.device_name, "discord_user");
+
+        events.send(Event::State(serde_json::json!({"type":"presenter_name","name":"new_discord_user","name_locked":true}))).unwrap();
+        client.poll();
+        assert_eq!(client.config.device_name, "new_discord_user");
+        events
+            .send(Event::State(
+                serde_json::json!({"type":"connected","name_locked":false}),
+            ))
+            .unwrap();
+        client.poll();
+        assert!(client.managed_name.is_none());
+        events
+            .send(Event::State(
+                serde_json::json!({"type":"presenter_name","name":"again","name_locked":true}),
+            ))
+            .unwrap();
+        events
+            .send(Event::Connection(ConnectionState::Disconnected))
+            .unwrap();
+        client.poll();
+        assert!(client.managed_name.is_none());
+    }
+
+    #[test]
+    fn attendee_drawer_opens_on_the_right_without_resizing_the_window() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (mut client, events) = client();
+        events
+            .send(Event::Connection(ConnectionState::Connected))
+            .unwrap();
+        events
+            .send(Event::State(
+                serde_json::json!({"type":"state","room_id":"room","status":"live"}),
+            ))
+            .unwrap();
+        events
+            .send(Event::State(
+                serde_json::json!({"type":"viewers","room_id":"room","viewers":["Alice","Bob"]}),
+            ))
+            .unwrap();
+        client.poll();
+        let output = click(&ctx, &mut client, "‹");
+        assert!(client.show_attendees);
+        assert!(
             output.viewport_output[&egui::ViewportId::ROOT]
                 .commands
                 .iter()
-                .find_map(|command| match command {
-                    egui::ViewportCommand::InnerSize(size) => Some(*size),
-                    _ => None,
-                })
-        };
-        let resize_frames = |client: &mut Gameroom, mut size: Vec2| {
-            let mut heights = vec![size.y];
-            for _ in 0..15 {
-                if let Some(next) = requested_size(client, frame(size, false)) {
-                    assert_eq!(next.x, size.x);
-                    size = next;
-                    heights.push(size.y);
-                }
+                .all(|command| !matches!(command, egui::ViewportCommand::InnerSize(_)))
+        );
+        for _ in 0..30 {
+            stream_frame(&ctx, &mut client, vec![]);
+        }
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        assert!(text_position(&output, "Alice").x > 350.0);
+        assert!(text_position(&output, "Bob").x > 350.0);
+        text_position(&output, "2 watching");
+        click(&ctx, &mut client, "›");
+        assert!(!client.show_attendees);
+    }
+
+    #[test]
+    #[ignore = "requires the server session's actual control-socket transcript"]
+    fn server_viewer_transcript_replays_in_the_attendee_drawer() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("GAMEROOM_VIEWER_TRANSCRIPT").expect("Set GAMEROOM_VIEWER_TRANSCRIPT"),
+        );
+        let messages: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let room = messages.first().unwrap()["room_id"].as_str().unwrap();
+        let (mut client, events) = client();
+        events
+            .send(Event::Connection(ConnectionState::Connected))
+            .unwrap();
+        events
+            .send(Event::State(
+                serde_json::json!({"type":"state","room_id":room,"status":"live"}),
+            ))
+            .unwrap();
+        client.poll();
+        client.show_attendees = true;
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut counts = Vec::new();
+        for message in messages {
+            let expected: Vec<String> = serde_json::from_value(message["viewers"].clone()).unwrap();
+            events.send(Event::State(message)).unwrap();
+            client.poll();
+            assert_eq!(client.viewers.as_ref().unwrap(), &expected);
+            counts.push(expected.len());
+            for _ in 0..30 {
+                stream_frame(&ctx, &mut client, vec![]);
             }
-            assert_eq!(client.last_fit_height, Some(size.y));
-            assert!(client.next_resize_at.is_none());
-            (size, heights)
-        };
-        let size = Vec2::new(740.0, 700.0);
-        let stream = requested_size(&mut client, frame(size, false)).unwrap();
-        assert_eq!(stream.x, size.x);
-        assert!(stream.y < 620.0);
-        let manually_resized = stream - Vec2::new(0.0, 20.0);
-        assert!(requested_size(&mut client, frame(manually_resized, false)).is_none());
+            let output = stream_frame(&ctx, &mut client, vec![]);
+            text_position(&output, &format!("{} watching", expected.len()));
+            assert!(
+                output.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .iter()
+                    .all(|command| !matches!(command, egui::ViewportCommand::InnerSize(_)))
+            );
+            for name in expected {
+                assert!(text_position(&output, &name).x > 350.0);
+            }
+        }
+        assert_eq!(counts, [0, 1, 2, 1, 0]);
+        std::fs::write(
+            path.with_extension("presenter-result.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "ok":true,"counts":counts,"drawer_rendered":true,"native_resize_requested":false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
 
-        client.password_draft = Some(String::new());
-        let (password, opening) = resize_frames(&mut client, manually_resized);
-        assert!(opening.len() > 2);
-        assert!(opening.windows(2).all(|pair| pair[0] < pair[1]));
-
-        client.password_draft = None;
-        let (closed, closing) = resize_frames(&mut client, password);
-        assert_eq!(closed, stream);
-        assert!(closing.len() > 2);
-        assert!(closing.windows(2).all(|pair| pair[0] > pair[1]));
-
-        client.tab = Tab::Diagnostics;
-        assert!(requested_size(&mut client, frame(closed, true)).is_none());
-        let (diagnostics, _) = resize_frames(&mut client, closed);
-        assert!(diagnostics.y < stream.y);
-
-        client.logs.extend((0..120).map(|i| format!("Event {i}")));
-        let (capped, _) = resize_frames(&mut client, diagnostics);
-        assert_eq!(capped.y, 620.0);
+    #[test]
+    #[ignore = "requires the server session's actual Discord identity transcript"]
+    fn server_identity_transcript_fills_and_locks_the_name() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("GAMEROOM_IDENTITY_TRANSCRIPT")
+                .expect("Set GAMEROOM_IDENTITY_TRANSCRIPT"),
+        );
+        let transcript: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let (mut client, events) = client();
+        events
+            .send(Event::Connection(ConnectionState::Connected))
+            .unwrap();
+        let ctx = egui::Context::default();
+        style(&ctx);
+        for phase in ["enrollment", "connected", "presenter_name"] {
+            let message = transcript[phase].clone();
+            let expected = message["name"].as_str().unwrap().to_owned();
+            assert_eq!(message["name_locked"], true);
+            events.send(Event::State(message)).unwrap();
+            client.poll();
+            assert_eq!(client.config.device_name, expected);
+            assert_eq!(client.managed_name.as_deref(), Some(expected.as_str()));
+            let output = stream_frame(&ctx, &mut client, vec![]);
+            text_position(&output, "From Discord");
+            text_position(&output, &expected);
+            click(&ctx, &mut client, &expected);
+            stream_frame(
+                &ctx,
+                &mut client,
+                vec![egui::Event::Text("cannot edit".into())],
+            );
+            assert_eq!(client.config.device_name, expected);
+        }
+        std::fs::write(path.with_extension("presenter-result.json"), br#"{"ok":true,"enrollment":true,"connected":true,"presenter_name":true,"name_editor_locked":true}"#).unwrap();
     }
 }

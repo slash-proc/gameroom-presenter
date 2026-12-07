@@ -1,6 +1,38 @@
 use std::{env, path::PathBuf};
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(bundled_local_capture)");
+    println!("cargo:rerun-if-env-changed=GAMEROOM_LOCAL_CAPTURE_DIR");
+    if let Some(directory) = env::var_os("GAMEROOM_LOCAL_CAPTURE_DIR") {
+        let directory = PathBuf::from(directory)
+            .canonicalize()
+            .expect("Local capture bundle exists");
+        let manifest = directory.join("manifest");
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        let identity =
+            std::fs::read_to_string(directory.join("identity")).expect("Local capture identity");
+        let mut source = format!(
+            "pub const IDENTITY: &str = {:?};\npub const FILES: &[(&str, &str, &[u8])] = &[\n",
+            identity.trim()
+        );
+        for line in std::fs::read_to_string(manifest)
+            .expect("Local capture manifest")
+            .lines()
+        {
+            let (digest, name) = line.split_once("  ").expect("SHA-256 manifest entry");
+            let name = name.strip_prefix("./").unwrap_or(name);
+            let path = directory.join(name);
+            println!("cargo:rerun-if-changed={}", path.display());
+            source.push_str(&format!(
+                "({name:?}, {digest:?}, include_bytes!({:?})),\n",
+                path
+            ));
+        }
+        source.push_str("];\n");
+        let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("local-runtime.rs");
+        std::fs::write(output, source).expect("Write local capture asset table");
+        println!("cargo:rustc-cfg=bundled_local_capture");
+    }
     println!("cargo:rustc-check-cfg=cfg(bundled_capture)");
     println!("cargo:rerun-if-env-changed=GAMEROOM_CAPTURE_BUILD");
     let Some(directory) = env::var_os("GAMEROOM_CAPTURE_BUILD") else {

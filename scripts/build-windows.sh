@@ -30,12 +30,16 @@ if { [ ! -f build/openssl-windows/lib64/libcrypto.a ] && [ ! -f build/openssl-wi
 fi
 ssl_lib="$PWD/build/openssl-windows/lib64"
 if [ ! -d "$ssl_lib" ]; then ssl_lib="$PWD/build/openssl-windows/lib"; fi
+bash scripts/build-capture-deps.sh windows
 cmake -S native -B build/native-windows -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Windows \
+  -DCAPTURE_PREFIX="$PWD/build/capture-windows/install" \
   -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ \
   -DOPENSSL_ROOT_DIR="$PWD/build/openssl-windows" -DOPENSSL_INCLUDE_DIR="$PWD/build/openssl-windows/include" \
   -DOPENSSL_CRYPTO_LIBRARY="$ssl_lib/libcrypto.a" -DOPENSSL_SSL_LIBRARY="$ssl_lib/libssl.a" \
   -DCMAKE_EXE_LINKER_FLAGS='-static -lcrypt32 -lws2_32 -lbcrypt'
 cmake --build build/native-windows -j4
+bash scripts/bundle-local-capture.sh windows
+export GAMEROOM_LOCAL_CAPTURE_DIR="$PWD/build/local-runtime-windows"
 export GAMEROOM_CAPTURE_BUILD="$PWD/build/native-windows"
 export OPENSSL_DIR="$PWD/build/openssl-windows" OPENSSL_LIB_DIR="$ssl_lib" OPENSSL_STATIC=1
 export PKG_CONFIG_ALLOW_CROSS=1
@@ -51,6 +55,11 @@ printf 'Gameroom %s\n' "$version" > build/windows/VERSION.txt
 cp LICENSE build/windows/LICENSE.txt
 cp THIRD_PARTY.md build/windows/THIRD_PARTY.txt
 cp third_party/moonlight-common-c/LICENSE.txt build/windows/MOONLIGHT-LICENSE.txt
+cp third_party/sunshine/LICENSE build/windows/SUNSHINE-LICENSE.txt
+cp build/capture-windows/ffmpeg/COPYING.GPLv3 build/windows/FFMPEG-LICENSE.txt
+cp build/capture-windows/x264/COPYING build/windows/X264-LICENSE.txt
+cp build/capture-windows/opus/COPYING build/windows/OPUS-LICENSE.txt
+cp -r build/local-runtime-windows/licenses build/windows/CAPTURE-NOTICES
 cp build/openssl-source/LICENSE.txt build/windows/OPENSSL-LICENSE.txt
 cp README.md build/windows/README.txt
 rm -f build/Gameroom-Windows-x64.zip

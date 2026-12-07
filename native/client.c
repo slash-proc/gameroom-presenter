@@ -125,9 +125,25 @@ static void *control_input(void *context) {
 #endif
     (void)context;
     char command[64];
-    while (fgets(command, sizeof(command), stdin)) {
-        if (strncmp(command, "keyframe", 8) == 0) request_idr = 1;
-        else if (strncmp(command, "stop", 4) == 0) { stopped = 1; break; }
+    size_t length = 0;
+    // A blocking stdio read holds the stdin lock, which can hang process cleanup.
+    for (;;) {
+        char byte;
+#ifdef _WIN32
+        int count = _read(_fileno(stdin), &byte, 1);
+#else
+        ssize_t count = read(STDIN_FILENO, &byte, 1);
+#endif
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        if (byte != '\n') {
+            if (length < sizeof(command) - 1) command[length++] = byte;
+            continue;
+        }
+        command[length] = '\0';
+        if (strcmp(command, "keyframe") == 0) request_idr = 1;
+        else if (strcmp(command, "stop") == 0) break;
+        length = 0;
     }
     stopped = 1;
     return 0;

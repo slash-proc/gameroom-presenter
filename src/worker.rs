@@ -20,6 +20,10 @@ use tokio_tungstenite::{
 
 #[derive(Clone, Debug)]
 pub enum Command {
+    ListApplications(String),
+    ListWindows,
+    SelectSource,
+    DiscardSource,
     Connect(Config),
     Disconnect,
     CheckPairing(String),
@@ -41,6 +45,13 @@ pub enum Command {
 }
 #[derive(Clone, Debug)]
 pub enum Event {
+    Applications {
+        host: String,
+        result: std::result::Result<Vec<crate::sunshine::Application>, String>,
+    },
+    Windows(std::result::Result<crate::local_capture::WindowList, String>),
+    SourceSelected(std::result::Result<crate::local_capture::Selection, String>),
+    SourceConsumed,
     Connection(ConnectionState),
     Config(Config),
     Status(String),
@@ -48,6 +59,7 @@ pub enum Event {
     State(Value),
     Pin(String),
     Paired(String),
+    CaptureCodec(String),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -66,6 +78,75 @@ struct Stream {
 struct Finished {
     request: String,
     result: Result<()>,
+}
+
+struct PreparedCapture {
+    selection: Option<crate::local_capture::Selection>,
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    output: BufReader<tokio::process::ChildStdout>,
+    log: JoinHandle<()>,
+}
+
+fn spawn_capture(
+    mut command: tokio::process::Command,
+    events: stdmpsc::Sender<Event>,
+) -> Result<PreparedCapture> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Cannot start native capture")?;
+    let stdin = child.stdin.take().context("Missing native control pipe")?;
+    let output = BufReader::new(child.stdout.take().context("Missing native media pipe")?);
+    let stderr = child.stderr.take().context("Missing native log pipe")?;
+    let log = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            emit(&events, Event::Log(line));
+        }
+    });
+    Ok(PreparedCapture {
+        selection: None,
+        child,
+        stdin,
+        output,
+        log,
+    })
+}
+
+async fn select_source(target: &str, events: stdmpsc::Sender<Event>) -> Result<PreparedCapture> {
+    let mut command = crate::local_capture::command()?;
+    if target == "picker" {
+        command.arg("--prepare-source");
+    } else {
+        command.args(["--prepare-window", target]);
+    }
+    command.env("GAMEROOM_PORTAL_FRESH_SELECTION", "1");
+    let mut prepared = spawn_capture(command, events)?;
+    let mut line = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(150),
+        (&mut prepared.output)
+            .take(4097)
+            .read_until(b'\n', &mut line),
+    )
+    .await??;
+    ensure!(line.len() <= 4096, "Invalid window selection response");
+    let response: Value =
+        serde_json::from_slice(&line).context("Window selection ended; see Diagnostics")?;
+    ensure!(
+        response["protocol"] == 1
+            && matches!(
+                response["selected"].as_str(),
+                Some("desktop" | "window" | "source")
+            ),
+        "Invalid source selection response"
+    );
+    prepared.selection = Some(serde_json::from_value(response)?);
+    Ok(prepared)
 }
 
 pub fn spawn() -> (stdmpsc::Sender<Command>, stdmpsc::Receiver<Event>) {
@@ -169,11 +250,56 @@ async fn run(
     let mut connected_at = None;
     let mut pairing: Option<JoinHandle<()>> = None;
     let (finished_tx, mut finished_rx) = mpsc::unbounded_channel::<Finished>();
+    let (selected_tx, mut selected_rx) =
+        mpsc::unbounded_channel::<(u64, Result<PreparedCapture>)>();
+    let mut selection_generation = 0u64;
+    let mut selecting: Option<JoinHandle<()>> = None;
+    let mut prepared_source: Option<PreparedCapture> = None;
     loop {
         tokio::select! {
+            Some((generation, result)) = selected_rx.recv() => {
+                if generation == selection_generation {
+                    selecting = None;
+                    match result {
+                        Ok(prepared) => { let selection = prepared.selection.clone().unwrap(); prepared_source = Some(prepared); emit(&events, Event::SourceSelected(Ok(selection))); }
+                        Err(error) => emit(&events, Event::SourceSelected(Err(format!("{error:#}")))),
+                    }
+                }
+            }
             command=rx.recv()=>{
                 let Some(command)=command else {break};
                 match command {
+                    Command::SelectSource | Command::DiscardSource => {
+                        selection_generation += 1;
+                        if let Some(task) = selecting.take() { task.abort(); }
+                        prepared_source = None;
+                        if matches!(command, Command::SelectSource) {
+                            let generation = selection_generation;
+                            let tx = selected_tx.clone(); let events = events.clone();
+                            selecting = Some(tokio::spawn(async move {
+                                let result = select_source("picker", events).await;
+                                let _ = tx.send((generation, result));
+                            }));
+                        }
+                    }
+                    Command::ListApplications(host) => {
+                        let events = events.clone();
+                        tokio::spawn(async move {
+                            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                                let mut source = Sunshine::new(&host)?;
+                                ensure!(source.is_paired().await?, "Pair with Sunshine first");
+                                source.applications().await
+                            }).await;
+                            let result = match result { Ok(result) => result, Err(error) => Err(error.into()) };
+                            emit(&events, Event::Applications { host, result: result.map_err(|error: anyhow::Error| format!("{error:#}")) });
+                        });
+                    }
+                    Command::ListWindows => {
+                        let events = events.clone();
+                        tokio::spawn(async move {
+                            emit(&events, Event::Windows(crate::local_capture::windows().await.map_err(|error| format!("{error:#}"))));
+                        });
+                    }
                     Command::Connect(next_config) => {
                         let next_session = match ServerSession::new(&next_config) {
                             Ok(session) => session,
@@ -216,6 +342,10 @@ async fn run(
                         emit(&events, Event::Connection(ConnectionState::Disconnected));
                     }
                     Command::Sync(next_config) => {
+                        if prepared_source.as_ref().and_then(|capture| capture.selection.as_ref()).is_some_and(|selection| selection.host() != next_config.settings.host) {
+                            prepared_source = None;
+                            emit(&events, Event::SourceConsumed);
+                        }
                         if let Some(active) = &session {
                             if server_origin(&next_config.server).ok().as_deref() != Some(active.origin.as_str()) {
                                 emit(&events, Event::Log("Server: Disconnect before switching servers".into()));
@@ -239,7 +369,7 @@ async fn run(
                             emit(&events, Event::Log("Registration: Disconnect before enrolling".into()));
                             continue;
                         }
-                        let result:Result<Config>=async {
+                        let result:Result<(Config,Value)>=async {
                             let origin = server_origin(&c.server)?;
                             let response=c.http()?.post(format!("{origin}/api/devices"))
                                 .json(&json!({"enrollment_token":enrollment_token})).send().await?;
@@ -248,11 +378,18 @@ async fn run(
                             let mut c=c;c.device_id=value["device_id"].as_str().context("Missing device ID")?.into();
                             c.device_token=value["device_token"].as_str().context("Missing device token")?.into();
                             c.enrollment_origin = Some(origin);
-                            Ok(c)
+                            if value["name_locked"] == true
+                                && let Some(name) = value["name"].as_str().filter(|name| !name.trim().is_empty()) {
+                                c.device_name = name.into();
+                            }
+                            Ok((c,value))
                         }.await;
                         match result {
-                            Ok(enrolled) => {
+                            Ok((enrolled,identity)) => {
                                 config = enrolled.clone();
+                                if identity["name_locked"].is_boolean() {
+                                    emit(&events,Event::State(json!({"type":"presenter_name","name":identity["name"],"name_locked":identity["name_locked"]})));
+                                }
                                 emit(&events, Event::Config(enrolled));
                                 emit(&events, Event::Status("Enrolled".into()));
                                 if let Err(error) = config.save() {
@@ -283,6 +420,9 @@ async fn run(
                         }));
                     }
                     Command::Action{action,settings,save_settings,stream_password}=>{
+                        if action == "start" && settings.window_target() == Some("picker") && prepared_source.is_none() {
+                            emit(&events, Event::SourceSelected(Err("Choose a window in Capture before starting the stream".into())));continue
+                        }
                         if let Err(e)=settings.validate(){emit(&events,Event::Log(e.to_string()));continue}
                         if matches!(action.as_str(), "start" | "settings") && !(1..=256).contains(&stream_password.len()) {
                             emit(&events,Event::Log("Set a stream password of 1 to 256 UTF-8 bytes".into()));continue
@@ -309,13 +449,16 @@ async fn run(
                                     }.await;
                                     match result {
                                         Ok((settings,room))=>{
+                                            let allow_restore = action == "settings" && stream.is_some() && config.settings.window_target() == Some("picker");
                                             stop(&mut stream).await;config.settings=settings.clone();
                                             if let Some(save)=value["save_settings"].as_bool(){config.save_settings=save;}
                                             let _=config.save();emit(&events,Event::Config(config.clone()));emit(&events,Event::Status("Starting stream".into()));
                                             let Some(active) = session.clone() else { continue };
                                             let (cancel,receive)=oneshot::channel();let events=events.clone();let tx=finished_tx.clone();
                                             let stream_request=request.clone();
-                                            let task=tokio::spawn(async move {let result=publish(active,settings,room,receive,events,request.clone(),tx.clone(),bundled_capture).await;
+                                            let prepared = if settings.is_local() && prepared_source.as_ref().and_then(|capture| capture.selection.as_ref()).is_some_and(|selection| selection.host() == settings.host) { prepared_source.take() } else { None };
+                                            if prepared.is_some() { emit(&events, Event::SourceConsumed); }
+                                            let task=tokio::spawn(async move {let result=publish(active,settings,room,receive,events,request.clone(),tx.clone(),bundled_capture,prepared,allow_restore).await;
                                                 let _=tx.send(Finished{request,result});});stream=Some(Stream{request:stream_request,cancel,task});
                                         }
                                         Err(e)=>{if let Some(ws)=socket.as_mut(){let _=send(ws,json!({"type":"result","request_id":request,"ok":false,"error":e.to_string()})).await;}}
@@ -325,6 +468,12 @@ async fn run(
                                 _=>emit(&events,Event::Log(format!("Unknown command: {action}"))),
                             }
                         } else {
+                            if value["name_locked"] == true
+                                && let Some(name) = value["name"].as_str().filter(|name| !name.trim().is_empty())
+                                && config.device_name != name {
+                                config.device_name = name.into();
+                                if let Err(error) = config.save() {emit(&events,Event::Log(format!("Profile: {error:#}")));}
+                            }
                             if let Some(status)=value["status"].as_str(){emit(&events,Event::Status(match status {"live"=>"Live".into(),"starting"=>"Starting stream".into(),"stopped"=>"Ready".into(),other=>other.into()}));}
                             if value["ok"]==false || value["type"]=="error" {emit(&events,Event::Log(value["error"].as_str().unwrap_or("Server rejected the request").into()));}
                             emit(&events,Event::State(value));
@@ -391,6 +540,9 @@ async fn run(
         }
     }
     stop(&mut stream).await;
+    if let Some(task) = selecting {
+        task.abort();
+    }
     if let Some(task) = pairing {
         task.abort();
     }
@@ -411,6 +563,199 @@ async fn close_control(socket: &mut Option<Socket>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "captures a disposable desktop; run through scripts/test-local-capture.sh"]
+    async fn local_media_publishes_to_tls_ingest_and_handles_viewer_keyframes() {
+        use openssl::{
+            asn1::Asn1Time,
+            hash::MessageDigest,
+            pkey::PKey,
+            rsa::Rsa,
+            x509::{
+                X509, X509NameBuilder,
+                extension::{BasicConstraints, SubjectAlternativeName},
+            },
+        };
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        let serial = openssl::bn::BigNum::from_u32(1)
+            .unwrap()
+            .to_asn1_integer()
+            .unwrap();
+        cert.set_serial_number(&serial).unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(Asn1Time::days_from_now(0).unwrap().as_ref())
+            .unwrap();
+        cert.set_not_after(Asn1Time::days_from_now(1).unwrap().as_ref())
+            .unwrap();
+        cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        let san = SubjectAlternativeName::new()
+            .dns("localhost")
+            .ip("127.0.0.1")
+            .build(&cert.x509v3_context(None, None))
+            .unwrap();
+        cert.append_extension(san).unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        let cert = cert.build();
+        let mut bundle = openssl::pkcs12::Pkcs12::builder();
+        bundle.name("test").pkey(&key).cert(&cert);
+        let identity =
+            native_tls::Identity::from_pkcs12(&bundle.build2("").unwrap().to_der().unwrap(), "")
+                .unwrap();
+        let acceptor = native_tls::TlsAcceptor::new(identity).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tested, received) = oneshot::channel();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let socket = acceptor.accept(socket).unwrap();
+            let mut socket = tokio_tungstenite::tungstenite::accept(socket).unwrap();
+            let source: Value =
+                serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(source["codec"], "h264");
+            assert_eq!(source["width"], 640);
+            let mut frames = 0;
+            let mut requested_idr = false;
+            loop {
+                let message = socket.read().unwrap();
+                if let Message::Binary(packet) = message {
+                    assert_eq!(&packet[..4], b"GSW1");
+                    if packet[5] == 1 {
+                        frames += 1;
+                        if frames == 1 {
+                            assert_eq!(packet[6] & 1, 1);
+                        }
+                        if frames == 15 {
+                            socket
+                                .send(Message::Text("{\"type\":\"request_idr\"}".into()))
+                                .unwrap();
+                        }
+                        if frames > 15 && packet[6] & 1 == 1 {
+                            requested_idr = true;
+                        }
+                        if frames >= 30 && requested_idr {
+                            break;
+                        }
+                    }
+                }
+            }
+            tested.send(()).unwrap();
+            loop {
+                if matches!(socket.read().unwrap(), Message::Close(_)) {
+                    break;
+                }
+            }
+            let _ = socket.flush();
+        });
+        let mut tls = native_tls::TlsConnector::builder();
+        tls.add_root_certificate(
+            native_tls::Certificate::from_pem(&cert.to_pem().unwrap()).unwrap(),
+        );
+        let session = ServerSession {
+            origin: format!("https://{address}"),
+            device_id: "test".into(),
+            token: "test".into(),
+            tls: tls.build().unwrap(),
+        };
+        let mut settings = Settings {
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate: 3000,
+            codec: "h264".into(),
+            ..Settings::default()
+        };
+        let (cancel, receive) = oneshot::channel();
+        let (events, logs) = stdmpsc::channel();
+        let prepared = if std::env::var_os("GAMEROOM_CAPTURE_WINDOW").is_some() {
+            let window = crate::local_capture::windows()
+                .await
+                .unwrap()
+                .windows
+                .into_iter()
+                .find(|window| window.title == "Gameroom capture test window")
+                .unwrap();
+            settings.host = format!("{}picker", crate::model::LOCAL_WINDOW_PREFIX);
+            let mut prepared = select_source(&window.id, events.clone()).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), prepared.output.read_u8())
+                    .await
+                    .is_err()
+            );
+            Some(prepared)
+        } else {
+            None
+        };
+        let (finished, mut results) = mpsc::unbounded_channel();
+        let task = tokio::spawn(publish(
+            session,
+            settings,
+            "fixture".into(),
+            receive,
+            events,
+            "test".into(),
+            finished,
+            false,
+            prepared,
+            false,
+        ));
+        tokio::time::timeout(Duration::from_secs(20), received)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(results.recv().await.unwrap().result.is_ok());
+        cancel.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server.join().unwrap();
+        assert!(
+            logs.try_iter()
+                .any(|event| matches!(event, Event::CaptureCodec(codec) if codec == "h264"))
+        );
+    }
+
+    #[tokio::test]
+    async fn local_handshake_preserves_buffered_media_and_reports_encoder() {
+        let mut reader = BufReader::new(
+            &b"{\"protocol\":1,\"codec\":\"h264\",\"encoder\":\"libx264\"}\nGSW1"[..],
+        );
+        assert_eq!(
+            local_format(&mut reader).await.unwrap(),
+            ("h264".into(), "libx264".into())
+        );
+        let mut media = [0; 4];
+        reader.read_exact(&mut media).await.unwrap();
+        assert_eq!(&media, b"GSW1");
+    }
+
+    #[tokio::test]
+    async fn local_handshake_rejects_bad_formats_and_unbounded_output() {
+        for preamble in [
+            b"{\"protocol\":2,\"codec\":\"h264\"}\n".to_vec(),
+            b"{\"protocol\":1,\"codec\":\"invalid\"}\n".to_vec(),
+            vec![b'x'; 4097],
+        ] {
+            assert!(local_format(&mut preamble.as_slice()).await.is_err());
+        }
+    }
 
     #[tokio::test]
     async fn relay_stops_retrying_an_unreachable_server() {
@@ -502,22 +847,96 @@ async fn publish(
     request: String,
     finished: mpsc::UnboundedSender<Finished>,
     bundled_capture: bool,
+    prepared: Option<PreparedCapture>,
+    allow_restore: bool,
 ) -> Result<()> {
-    let mut params = capture_command(bundled_capture)?;
-    let output = tokio::select! {
-        result = tokio::time::timeout(SEND_TIMEOUT, params.kill_on_drop(true).arg("--launch-params").output()) => result??,
-        _ = &mut cancel => return Ok(()),
-    };
     ensure!(
-        output.status.success(),
-        "Cannot read native launch parameters"
+        settings.window_target() != Some("picker") || prepared.is_some() || allow_restore,
+        "Choose a window in Capture before starting the stream"
     );
-    let mut sunshine = Sunshine::new(&settings.host)?;
-    let launch_params = String::from_utf8_lossy(&output.stdout);
-    let launch = tokio::select! {
-        result=sunshine.launch(&settings,&launch_params)=>result?,
-        _=&mut cancel=>return Ok(()),
+    let capture = if let Some(mut prepared) = prepared {
+        let start = format!(
+            "start {} {} {} {} {}\n",
+            settings.width, settings.height, settings.fps, settings.bitrate, settings.codec
+        );
+        prepared.stdin.write_all(start.as_bytes()).await?;
+        prepared
+    } else {
+        let mut command;
+        if settings.is_local() {
+            command = crate::local_capture::command()?;
+            command.args([
+                settings.width.to_string(),
+                settings.height.to_string(),
+                settings.fps.to_string(),
+                settings.bitrate.to_string(),
+                settings.codec.clone(),
+            ]);
+            if let Some(window) = settings.window_target() {
+                command.args(["--window", window]);
+            }
+        } else {
+            let mut params = capture_command(bundled_capture)?;
+            let output = tokio::select! {
+                result = tokio::time::timeout(SEND_TIMEOUT, params.kill_on_drop(true).arg("--launch-params").output()) => result??,
+                _ = &mut cancel => return Ok(()),
+            };
+            ensure!(
+                output.status.success(),
+                "Cannot read native launch parameters"
+            );
+            let mut sunshine = Sunshine::new(&settings.host)?;
+            let launch_params = String::from_utf8_lossy(&output.stdout);
+            let launch = tokio::select! {
+                result=sunshine.launch(&settings,&launch_params)=>result?,
+                _=&mut cancel=>return Ok(()),
+            };
+            command = capture_command(bundled_capture)?;
+            command
+                .args([
+                    settings.host.clone(),
+                    launch.version,
+                    launch.rtsp,
+                    settings.width.to_string(),
+                    settings.height.to_string(),
+                    settings.fps.to_string(),
+                    settings.bitrate.to_string(),
+                    launch.codec_mask,
+                    settings.codec.clone(),
+                ])
+                .env("GS_RIKEY", launch.key)
+                .env("GS_RIIV", launch.iv)
+                .env("GS_CONTROL_STDIN", "1");
+        }
+        spawn_capture(command, events.clone())?
     };
+    let PreparedCapture {
+        selection: _,
+        mut child,
+        mut stdin,
+        mut output,
+        log,
+    } = capture;
+    let codec = if settings.is_local() {
+        let format = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(150), local_format(&mut output)) => result.context("Waiting for screen capture permission timed out")??,
+            _ = &mut cancel => return Ok(()),
+        };
+        ensure!(
+            format.0 == settings.codec,
+            "Requested {} but local capture returned {}",
+            settings.codec,
+            format.0
+        );
+        emit(
+            &events,
+            Event::Log(format!("Local capture: {} ({})", format.0, format.1)),
+        );
+        format.0
+    } else {
+        settings.codec.clone()
+    };
+    emit(&events, Event::CaptureCodec(codec.clone()));
     let ingest_path = format!("/ingest/{room}");
     let mut ws = tokio::select! {
         result = connect(&session, &ingest_path) => result?,
@@ -526,43 +945,14 @@ async fn publish(
     send(
         &mut ws,
         json!({"type":"source","width":settings.width,"height":settings.height,"fps":settings.fps,
-        "bitrate":settings.bitrate,"codec":settings.codec}),
+        "bitrate":settings.bitrate,"codec":codec}),
     )
     .await?;
-    let mut child = capture_command(bundled_capture)?
-        .args([
-            settings.host.clone(),
-            launch.version,
-            launch.rtsp,
-            settings.width.to_string(),
-            settings.height.to_string(),
-            settings.fps.to_string(),
-            settings.bitrate.to_string(),
-            launch.codec_mask,
-            settings.codec,
-        ])
-        .env("GS_RIKEY", launch.key)
-        .env("GS_RIIV", launch.iv)
-        .env("GS_CONTROL_STDIN", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("Cannot start native relay")?;
-    let mut stdin = child.stdin.take().context("Missing native control pipe")?;
-    let mut output = child.stdout.take().context("Missing native media pipe")?;
-    let stderr = child.stderr.take().context("Missing native log pipe")?;
-    let log = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            emit(&events, Event::Log(line));
-        }
-    });
     // Keep an incomplete record future alive while keyframe and ping messages arrive.
     let (mut sink, mut input) = ws.split();
     let result:Result<()>=async {
-        let _=finished.send(Finished{request,result:Ok(())});
+        let mut started = false;
+        let startup_deadline = Instant::now() + Duration::from_secs(15);
         let mut header=[0u8;32];
         loop {
             let record=async {
@@ -577,11 +967,18 @@ async fn publish(
             loop {
                 tokio::select! {
                     _=&mut cancel=>return Ok(()),
+                    _=tokio::time::sleep_until(startup_deadline), if !started => anyhow::bail!("Capture did not produce video; see Diagnostics"),
                     packet = &mut record => {
-                        let packet = Message::Binary(packet?.into());
+                        let packet = packet?;
+                        let video = packet[5] == 1;
+                        let packet = Message::Binary(packet.into());
                         tokio::select! {
                             result = tokio::time::timeout(SEND_TIMEOUT, sink.send(packet)) => {
                                 result.context("Publishing stalled")??;
+                                if !started && video {
+                                    let _=finished.send(Finished{request:request.clone(),result:Ok(())});
+                                    started = true;
+                                }
                             }
                             _ = &mut cancel => return Ok(()),
                         }
@@ -614,4 +1011,44 @@ async fn publish(
     let _ = tokio::time::timeout(SEND_TIMEOUT, sink.close()).await;
     log.abort();
     result
+}
+
+async fn local_format(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+) -> Result<(String, String)> {
+    // Bound the text preamble without consuming binary data buffered after it.
+    let mut bytes = Vec::new();
+    loop {
+        let byte = reader
+            .read_u8()
+            .await
+            .context("Local capture stopped before producing video; see Diagnostics")?;
+        if byte == b'\n' {
+            break;
+        }
+        ensure!(
+            bytes.len() < 4096,
+            "Local capture returned an oversized format description"
+        );
+        bytes.push(byte);
+    }
+    let format: Value = serde_json::from_slice(&bytes).context("Invalid local capture format")?;
+    ensure!(
+        format["protocol"] == 1,
+        "Unsupported local capture protocol"
+    );
+    let codec = format["codec"]
+        .as_str()
+        .context("Local capture omitted its codec")?;
+    ensure!(
+        ["h264", "hevc", "av1"].contains(&codec),
+        "Unsupported local capture codec"
+    );
+    Ok((
+        codec.into(),
+        format["encoder"]
+            .as_str()
+            .unwrap_or("unknown encoder")
+            .into(),
+    ))
 }
