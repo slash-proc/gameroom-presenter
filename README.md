@@ -51,10 +51,11 @@ Linux requires glibc 2.36 or newer, X11/XWayland, OpenGL, and
    To capture another machine, select **Remote Sunshine**, choose **Add host**
    in the **Host** list, enter its address, and click **Pair with Sunshine**.
    Enter the displayed random PIN in Sunshine's web interface. Pairing controls
-   are shown directly beneath the host selector. Saved pairings appear in the
+   appear only for a new host or when fresh pairing is required. Saved pairings appear in the
    **Host** list for reuse. Click the **Application** dropdown to choose
    one of the host's configured Sunshine applications. These are launch
    entries supplied by Sunshine, which captures its configured display.
+   Use **Remove pairing** in the **Host** list to forget a host and its local credentials.
 3. In **Capture**, choose resolution, frame rate, bitrate, and codec. New profiles
    use the display mode on the computer running Gameroom when available, with
    1920 × 1080 at 60 fps as the fallback. Use **Match display** to apply the

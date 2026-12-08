@@ -17,6 +17,15 @@ use std::{
 };
 static IDENTITY_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[derive(Debug)]
+pub struct PairingRequired;
+impl std::fmt::Display for PairingRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pair with Sunshine first")
+    }
+}
+impl std::error::Error for PairingRequired {}
+
 pub struct Sunshine {
     host: String,
     path: PathBuf,
@@ -55,6 +64,9 @@ pub fn generate_pairing_pin() -> Result<String> {
 fn fields(text: &str) -> Result<HashMap<String, String>> {
     let doc = roxmltree::Document::parse(text)?;
     let root = doc.root_element();
+    if matches!(root.attribute("status_code"), Some("401" | "403")) {
+        return Err(PairingRequired.into());
+    }
     ensure!(
         root.attribute("status_code").unwrap_or("200") == "200",
         "Sunshine: {}",
@@ -93,6 +105,20 @@ pub fn has_saved_pairing(host: &str) -> bool {
 }
 pub fn saved_hosts() -> Result<Vec<String>> {
     read_saved_hosts(&directory().join("pairing"))
+}
+pub fn remove_pairing(host: &str) -> Result<()> {
+    let _lock = IDENTITY_WRITE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Pairing identity writer is unavailable"))?;
+    remove_pairing_at(&directory().join("pairing"), host)
+}
+fn remove_pairing_at(root: &Path, host: &str) -> Result<()> {
+    let path = host_directory(root, host)?;
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 fn read_saved_hosts(root: &Path) -> Result<Vec<String>> {
     let entries = match std::fs::read_dir(root) {
@@ -239,18 +265,20 @@ impl Sunshine {
             .query(&p)
             .send()
             .await
-            .context("Cannot reach Sunshine")?
-            .error_for_status()?;
+            .context("Cannot reach Sunshine")?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return Err(PairingRequired.into());
+        }
+        let response = response.error_for_status()?;
         if secure {
             let actual = response
                 .extensions()
                 .get::<reqwest::tls::TlsInfo>()
                 .and_then(|i| i.peer_certificate())
                 .context("Sunshine did not provide its TLS certificate")?;
-            ensure!(
-                openssl::memcmp::eq(actual, &self.server.as_ref().unwrap().to_der()?),
-                "Sunshine certificate changed; pair again"
-            );
+            if !openssl::memcmp::eq(actual, &self.server.as_ref().unwrap().to_der()?) {
+                return Err(PairingRequired.into());
+            }
         }
         fields(&response.text().await?)
     }
@@ -277,7 +305,11 @@ impl Sunshine {
         }
         let info = self.request("serverinfo", false, vec![]).await?;
         self.https_port = field(&info, "HttpsPort", "47984").parse()?;
-        let info = self.request("serverinfo", true, vec![]).await?;
+        let info = match self.request("serverinfo", true, vec![]).await {
+            Ok(info) => info,
+            Err(error) if error.is::<PairingRequired>() => return Ok(false),
+            Err(error) => return Err(error),
+        };
         Ok(field(&info, "PairStatus", "0") == "1")
     }
 
@@ -374,10 +406,9 @@ impl Sunshine {
         s.validate()?;
         let info = self.request("serverinfo", true, vec![]).await?;
         self.https_port = field(&info, "HttpsPort", "47984").parse()?;
-        ensure!(
-            field(&info, "PairStatus", "0") == "1",
-            "Sunshine does not recognize this relay; pair it first"
-        );
+        if field(&info, "PairStatus", "0") != "1" {
+            return Err(PairingRequired.into());
+        }
         let mask: u32 = field(&info, "ServerCodecModeSupport", "1").parse()?;
         let required = match s.codec.as_str() {
             "hevc" => 0x100,
@@ -555,7 +586,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(super::read_saved_hosts(&root).unwrap(), ["192.0.2.10"]);
+        super::remove_pairing_at(&root, "192.0.2.10").unwrap();
+        assert!(super::read_saved_hosts(&root).unwrap().is_empty());
+        assert!(!super::host_directory(&root, "192.0.2.10").unwrap().exists());
+        assert!(super::host_directory(&root, "gaming-pc").unwrap().exists());
+        super::remove_pairing_at(&root, "192.0.2.10").unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn denied_pairing_is_distinct_from_other_sunshine_errors() {
+        for status in [401, 403] {
+            let error = super::fields(&format!(r#"<root status_code="{status}"/>"#)).unwrap_err();
+            assert!(error.is::<super::PairingRequired>());
+        }
+        assert!(
+            !super::fields(r#"<root status_code="500"/>"#)
+                .unwrap_err()
+                .is::<super::PairingRequired>()
+        );
     }
     #[test]
     fn application_list_keeps_all_names_and_ids() {

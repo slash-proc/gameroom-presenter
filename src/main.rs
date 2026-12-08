@@ -190,6 +190,8 @@ struct Gameroom {
     adding_sunshine_host: bool,
     sunshine_address: String,
     sunshine_pairing_pending: Option<String>,
+    sunshine_pairing_required: Option<String>,
+    sunshine_check_error: Option<String>,
     adding_preset: bool,
 }
 
@@ -263,6 +265,8 @@ impl Gameroom {
             adding_sunshine_host,
             sunshine_address: String::new(),
             sunshine_pairing_pending: None,
+            sunshine_pairing_required: None,
+            sunshine_check_error: None,
             adding_preset: false,
             commands,
             events,
@@ -569,6 +573,12 @@ impl Gameroom {
                     )
                 }
                 Event::Paired(host) => {
+                    // A check that finished after removal must not restore the entry.
+                    if !self.config.sunshine_hosts.contains(&host)
+                        && self.sunshine_pairing_pending.as_deref() != Some(host.as_str())
+                    {
+                        continue;
+                    }
                     if self.sunshine_pairing_pending.as_deref() == Some(host.as_str()) {
                         self.sunshine_pairing_pending = None;
                         self.reset_sunshine_pin();
@@ -581,6 +591,8 @@ impl Gameroom {
                         self.notice.clear();
                     }
                     if host == self.config.settings.host && !self.config.settings.is_local() {
+                        self.sunshine_pairing_required = None;
+                        self.sunshine_check_error = None;
                         if !self.adding_sunshine_host
                             || gameroom::sunshine::host_address(&self.sunshine_address)
                                 .ok()
@@ -597,6 +609,34 @@ impl Gameroom {
                         || (self.config.settings.is_local() && host == self.config.sunshine_host)
                     {
                         self.paired_host = Some(host);
+                    }
+                }
+                Event::SunshinePairingChecked { host, result } => {
+                    if !self.config.sunshine_hosts.contains(&host)
+                        || host != self.config.settings.host
+                        || self.adding_sunshine_host
+                    {
+                        continue;
+                    }
+                    self.sunshine_check_error = None;
+                    self.sunshine_pairing_required = None;
+                    match result {
+                        Ok(true) => {
+                            self.sunshine_pairing_required = None;
+                            self.paired_host = Some(host.clone());
+                            self.applications_loading = Some(host.clone());
+                            self.send(Command::ListApplications(host));
+                        }
+                        Ok(false) => {
+                            self.paired_host = None;
+                            self.applications = None;
+                            self.sunshine_pairing_required = Some(host);
+                            self.reset_sunshine_pin();
+                        }
+                        Err(error) => {
+                            self.paired_host = None;
+                            self.sunshine_check_error = Some(error);
+                        }
                     }
                 }
                 Event::CaptureCodec(codec) => self.capture_codec = Some(codec),
@@ -1188,6 +1228,8 @@ impl Gameroom {
         self.applications_loading = None;
         self.application_picker = None;
         self.notice.clear();
+        self.sunshine_pairing_required = None;
+        self.sunshine_check_error = None;
         self.reset_sunshine_pin();
         self.send(Command::CheckPairing(host));
         self.sync();
@@ -1196,6 +1238,7 @@ impl Gameroom {
     fn sunshine_host_picker(&mut self, ui: &mut egui::Ui) {
         let mut selected = None;
         let mut add = false;
+        let mut remove = false;
         ui.add_enabled_ui(self.sunshine_pairing_pending.is_none(), |ui| {
             ui.horizontal(|ui| {
                 ui.label("Host");
@@ -1222,6 +1265,9 @@ impl Gameroom {
                         if !self.config.sunshine_hosts.is_empty() {
                             ui.separator();
                         }
+                        if !self.adding_sunshine_host {
+                            remove = ui.selectable_label(false, "Remove pairing").clicked();
+                        }
                         if ui
                             .selectable_label(self.adding_sunshine_host, "Add host")
                             .clicked()
@@ -1236,10 +1282,36 @@ impl Gameroom {
             self.sunshine_address.clear();
             self.application_picker = None;
             self.notice.clear();
+            self.sunshine_pairing_required = None;
+            self.sunshine_check_error = None;
             self.reset_sunshine_pin();
         }
         if let Some(host) = selected {
             self.select_sunshine_host(host);
+        }
+        if remove {
+            let host = self.config.settings.host.clone();
+            match gameroom::sunshine::remove_pairing(&host) {
+                Ok(()) => {
+                    self.config.sunshine_hosts.retain(|saved| saved != &host);
+                    self.config.sunshine_host.clear();
+                    self.config.settings.host.clear();
+                    self.config.settings.app_id = None;
+                    self.app_id.clear();
+                    self.paired_host = None;
+                    self.applications = None;
+                    self.applications_loading = None;
+                    self.application_picker = None;
+                    self.adding_sunshine_host = true;
+                    self.sunshine_address.clear();
+                    self.sunshine_pairing_required = None;
+                    self.sunshine_check_error = None;
+                    self.notice.clear();
+                    self.reset_sunshine_pin();
+                    self.sync();
+                }
+                Err(error) => self.notice = format!("Pairing: Could not remove {host}: {error}"),
+            }
         }
         if self.adding_sunshine_host {
             label(ui, "Host address");
@@ -1256,16 +1328,22 @@ impl Gameroom {
         if paired {
             ui.label(RichText::new("Paired").color(ui.visuals().hyperlink_color));
         }
-        self.pairing_controls(
-            ui,
-            if paired {
-                "Pair again"
-            } else {
-                "Pair with Sunshine"
-            },
-        );
         if paired {
             self.remote_application_picker(ui);
+        } else if self.sunshine_pairing_required.as_deref()
+            == Some(self.config.settings.host.as_str())
+        {
+            ui.label("This host needs to be paired.");
+            self.pairing_controls(ui, "Pair with Sunshine");
+        } else if let Some(error) = &self.sunshine_check_error {
+            ui.label("Could not connect to Sunshine.")
+                .on_hover_text(error);
+            if ui.button("Retry").clicked() {
+                self.sunshine_check_error = None;
+                self.send(Command::CheckPairing(self.config.settings.host.clone()));
+            }
+        } else {
+            ui.label("Connecting to Sunshine…");
         }
     }
 
@@ -1835,7 +1913,10 @@ impl Gameroom {
                             ui.separator();
                         }
                         if ui
-                            .selectable_label(self.adding_server && self.editing_server.is_none(), "Add server")
+                            .selectable_label(
+                                self.adding_server && self.editing_server.is_none(),
+                                "Add server",
+                            )
                             .clicked()
                         {
                             add = true;
@@ -2668,7 +2749,11 @@ mod tests {
 
     #[test]
     fn successful_pairing_replaces_pin_instructions_without_connecting_the_relay() {
-        let (mut client, events) = client();
+        let (commands, _requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let mut client = Gameroom::with_channels(Config::default(), commands, receiver);
+        client.config.settings.host = "gaming-pc".into();
+        client.sunshine_pairing_pending = Some("gaming-pc".into());
         events.send(Event::Pin("1234".into())).unwrap();
         client.poll();
         assert!(client.notice.contains("1234"));
@@ -2689,7 +2774,11 @@ mod tests {
 
     #[test]
     fn recognizing_saved_pairing_keeps_enrollment_errors_visible() {
-        let (mut client, events) = client();
+        let (commands, _requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let mut client = Gameroom::with_channels(Config::default(), commands, receiver);
+        client.config.settings.host = "gaming-pc".into();
+        client.config.remember_sunshine_host("gaming-pc");
         client.notice = "Registration: Enrollment failed".into();
         events
             .send(Event::Paired(client.config.settings.host.clone()))
@@ -2878,6 +2967,81 @@ mod tests {
         assert_eq!(client.app_id, "33");
         assert_eq!(client.preset_for(&client.config.settings), "Fast HEVC");
         assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn saved_sunshine_hosts_hide_pins_until_pairing_is_required_and_can_be_removed() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let host = format!("sunshine-ui-test-{}", uuid::Uuid::new_v4());
+        let mut config = Config::default();
+        config.sunshine_hosts = vec![host.clone(), "another-pc".into()];
+        config.settings.host = host.clone();
+        config.sunshine_host = host.clone();
+        let mut client = Gameroom::with_channels(config, commands, receiver);
+        client.tab = Tab::Capture;
+        client.adding_server = false;
+        let has_text = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label))
+        };
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        assert!(!has_text(&output, "Pairing PIN"));
+        events
+            .send(Event::SunshinePairingChecked {
+                host: host.clone(),
+                result: Err("Connection refused".into()),
+            })
+            .unwrap();
+        client.poll();
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        assert!(!has_text(&output, "Pairing PIN"));
+        click(&ctx, &mut client, "Retry");
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::CheckPairing(checked) if checked == host)
+        );
+        events
+            .send(Event::SunshinePairingChecked {
+                host: host.clone(),
+                result: Ok(false),
+            })
+            .unwrap();
+        client.poll();
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        assert!(has_text(&output, "Pairing PIN"));
+        events
+            .send(Event::SunshinePairingChecked {
+                host: host.clone(),
+                result: Ok(true),
+            })
+            .unwrap();
+        client.poll();
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::ListApplications(checked) if checked == host)
+        );
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        assert!(!has_text(&output, "Pairing PIN"));
+        assert!(!has_text(&output, "Pair again"));
+        click(&ctx, &mut client, &host);
+        click(&ctx, &mut client, "Remove pairing");
+        assert_eq!(client.config.sunshine_hosts, ["another-pc"]);
+        assert!(client.config.sunshine_host.is_empty());
+        assert!(client.config.settings.host.is_empty());
+        assert!(client.adding_sunshine_host);
+        assert!(client.paired_host.is_none());
+        assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
+        events.send(Event::Paired(host.clone())).unwrap();
+        events
+            .send(Event::SunshinePairingChecked {
+                host: host.clone(),
+                result: Ok(true),
+            })
+            .unwrap();
+        client.poll();
+        assert!(!client.config.sunshine_hosts.contains(&host));
+        assert!(client.paired_host.is_none());
         assert!(requests.try_recv().is_err());
     }
 

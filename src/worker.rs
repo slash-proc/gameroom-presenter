@@ -63,6 +63,10 @@ pub enum Event {
     State(Value),
     Pin(String),
     Paired(String),
+    SunshinePairingChecked {
+        host: String,
+        result: std::result::Result<bool, String>,
+    },
     CaptureCodec(String),
     ActiveSettings(Settings),
     PairingRequired {
@@ -335,10 +339,13 @@ async fn run(
                         tokio::spawn(async move {
                             let result = tokio::time::timeout(Duration::from_secs(15), async {
                                 let mut source = Sunshine::new(&host)?;
-                                ensure!(source.is_paired().await?, "Pair with Sunshine first");
+                                if !source.is_paired().await? {return Err(crate::sunshine::PairingRequired.into());}
                                 source.applications().await
                             }).await;
                             let result = match result { Ok(result) => result, Err(error) => Err(error.into()) };
+                            if result.as_ref().err().is_some_and(|error| error.is::<crate::sunshine::PairingRequired>()) {
+                                emit(&events,Event::SunshinePairingChecked {host:host.clone(),result:Ok(false)});
+                            }
                             emit(&events, Event::Applications { host, result: result.map_err(|error: anyhow::Error| format!("{error:#}")) });
                         });
                     }
@@ -455,12 +462,9 @@ async fn run(
                     }
                     Command::CheckPairing(host)=>{
                         let events=events.clone();tokio::spawn(async move {
-                            let result=async {Sunshine::new(&host)?.is_paired().await}.await;
-                            match result {
-                                Ok(true)=>emit(&events,Event::Paired(host)),
-                                Ok(false)=>{},
-                                Err(error)=>emit(&events,Event::Log(format!("Sunshine pairing check: {error:#}"))),
-                            }
+                            let result=tokio::time::timeout(Duration::from_secs(15), async {Sunshine::new(&host)?.is_paired().await}).await;
+                            let result=match result {Ok(result)=>result,Err(error)=>Err(error.into())};
+                            emit(&events,Event::SunshinePairingChecked {host,result:result.map_err(|error: anyhow::Error|format!("{error:#}"))});
                         });
                     }
                     Command::Pair{config:c,pin}=>{
@@ -1018,7 +1022,15 @@ async fn publish(
             let mut sunshine = Sunshine::new(&settings.host)?;
             let launch_params = String::from_utf8_lossy(&output.stdout);
             let launch = tokio::select! {
-                result=sunshine.launch(&settings,&launch_params)=>result?,
+                result=sunshine.launch(&settings,&launch_params)=>match result {
+                    Ok(launch)=>launch,
+                    Err(error)=>{
+                        if error.is::<crate::sunshine::PairingRequired>() {
+                            emit(&events,Event::SunshinePairingChecked {host:settings.host.clone(),result:Ok(false)});
+                        }
+                        return Err(error);
+                    }
+                },
                 _=&mut cancel=>return Ok(()),
             };
             command = capture_command(bundled_capture)?;
