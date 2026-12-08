@@ -14,8 +14,12 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+mod desktop;
 mod theme;
 
+const APP_ID: &str = "gameroom";
+const ICON_PNG: &[u8] = include_bytes!("../images/icon.png");
 const MIN_HEIGHT: f32 = 190.0;
 const WINDOW_MARGIN: i8 = 22;
 const VERSION: &str = match option_env!("GAMEROOM_VERSION") {
@@ -59,15 +63,25 @@ fn main() -> eframe::Result {
         println!("Gameroom smoke test passed");
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|arg| arg == "--install-desktop-entry") {
+        if let Err(error) = desktop::install(true) {
+            eprintln!("Cannot install Gameroom desktop entry: {error:#}");
+            std::process::exit(1);
+        }
+        println!("Installed Gameroom desktop entry and icon.");
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    let desktop_error = desktop::install(false).err();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Gameroom")
-            .with_app_id("gameroom")
+            .with_app_id(APP_ID)
             .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../images/icon.png"))
-                    .expect("Decode bundled Gameroom icon"),
+                eframe::icon_data::from_png_bytes(ICON_PNG).expect("Decode bundled Gameroom icon"),
             )
-            .with_inner_size([740.0, 640.0])
+            .with_inner_size([900.0, 640.0])
             .with_min_inner_size([600.0, MIN_HEIGHT]),
         ..Default::default()
     };
@@ -76,6 +90,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             let mut app = Gameroom::new();
+            #[cfg(target_os = "linux")]
+            if let Some(error) = desktop_error {
+                app.logs.push_back(format!("Desktop icon: {error:#}"));
+            }
             style(&cc.egui_ctx);
             app.appearance.update(&cc.egui_ctx, app.config.theme);
             Ok(Box::new(app))
@@ -291,7 +309,7 @@ impl Gameroom {
             capture_codec: None,
             room_id: None,
             viewers: None,
-            show_attendees: false,
+            show_attendees: true,
             managed_name: None,
             applications: None,
             applications_loading: None,
@@ -822,9 +840,64 @@ impl Gameroom {
                     );
                     ui.label(RichText::new(count).weak());
                 }
+                self.stream_indicator(ui);
             });
         });
         ui.separator();
+    }
+
+    fn stream_indicator(&self, ui: &mut egui::Ui) {
+        let status = if self.live {
+            "Live"
+        } else if self.busy {
+            "Starting"
+        } else if self.connected && (1..=256).contains(&self.config.stream_password.len()) {
+            "Ready"
+        } else {
+            "Idle"
+        };
+        let color = if self.live {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        ui.label(RichText::new(status).color(color));
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+        let center = rect.center();
+        let painter = ui.painter();
+        if self.live {
+            painter.circle_filled(
+                center,
+                7.0,
+                Color32::from_rgba_unmultiplied(240, 40, 45, 28),
+            );
+        }
+        painter.circle_filled(
+            center,
+            5.5,
+            ui.visuals().widgets.noninteractive.bg_stroke.color,
+        );
+        painter.circle_filled(
+            center,
+            4.5,
+            if self.live {
+                Color32::from_rgb(240, 40, 45)
+            } else {
+                ui.visuals().weak_text_color().gamma_multiply(0.35)
+            },
+        );
+        if self.live {
+            painter.circle_filled(
+                center + Vec2::new(-1.3, -1.5),
+                1.3,
+                Color32::from_rgb(255, 175, 175),
+            );
+        }
+        response.on_hover_text(if self.live {
+            "Stream is live"
+        } else {
+            "Not streaming"
+        });
     }
 
     fn attendee_list(&self, ui: &mut egui::Ui) {
@@ -865,16 +938,7 @@ impl Gameroom {
             && (self.config.settings.is_local() || !self.adding_sunshine_host)
             && (self.config.settings.window_target() != Some("picker") || self.selection_ready);
         let streaming = self.live || self.busy;
-        let (status, color) = if self.live {
-            ("Live", ui.visuals().hyperlink_color)
-        } else if self.busy {
-            ("Starting", ui.visuals().hyperlink_color)
-        } else if self.connected && password_ready {
-            ("Ready", ui.visuals().hyperlink_color)
-        } else {
-            ("Idle", ui.visuals().weak_text_color())
-        };
-        section_heading(ui, "Stream", status, color);
+        ui.heading("Stream");
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
                 if streaming {
@@ -2527,7 +2591,7 @@ mod tests {
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    Vec2::new(600.0, 640.0),
+                    Vec2::new(900.0, 640.0),
                 )),
                 events,
                 ..Default::default()
@@ -3827,7 +3891,7 @@ mod tests {
     }
 
     #[test]
-    fn attendee_drawer_opens_on_the_right_without_resizing_the_window() {
+    fn attendee_drawer_is_open_by_default_and_toggles_without_resizing_the_window() {
         let ctx = egui::Context::default();
         style(&ctx);
         let (mut client, events) = client();
@@ -3845,8 +3909,8 @@ mod tests {
             ))
             .unwrap();
         client.poll();
-        let output = click(&ctx, &mut client, "‹");
         assert!(client.show_attendees);
+        let output = stream_frame(&ctx, &mut client, vec![]);
         assert!(
             output.viewport_output[&egui::ViewportId::ROOT]
                 .commands
@@ -3862,6 +3926,8 @@ mod tests {
         text_position(&output, "2 watching");
         click(&ctx, &mut client, "›");
         assert!(!client.show_attendees);
+        click(&ctx, &mut client, "‹");
+        assert!(client.show_attendees);
     }
 
     #[test]

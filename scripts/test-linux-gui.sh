@@ -3,6 +3,7 @@ set -euo pipefail
 cd /workspace
 mkdir -p build/tmp build/gui-preview build/linux-preview
 export GAMEROOM_DATA=/workspace/build/linux-preview
+export XDG_DATA_HOME=/workspace/build/linux-preview/desktop
 xvfb-run -a -s '-screen 0 1280x1200x24' bash -c '
   set -e
   build/linux/gameroom >build/logs/linux-gui.log 2>&1 &

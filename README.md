@@ -21,9 +21,10 @@ On Windows, run the downloaded executable. On Linux, grant execute permission
 with `chmod +x Gameroom-vX.Y.Z-Linux-x64`, then run it. From the archives,
 launch `Gameroom.exe` on Windows or `./gameroom` on Linux.
 
-The Linux archive also includes `./install-desktop-entry.sh` to add Gameroom
-to your application menu with its icon. Run it from the folder where you want
-to keep Gameroom; rerun it if you move that folder.
+On Linux, launching Gameroom registers its icon and application-menu entry for
+your user, including for Alt+Tab and the dock. Moving the executable updates
+the entry on its next launch. The archive also includes
+`./install-desktop-entry.sh` to register it without opening the window.
 
 The executable includes its native capture helpers, encoders, and OpenSSL. Python, Rust, and Docker
 are not required to run the application.
@@ -99,9 +100,10 @@ choose **This computer** to switch them to local capture.
 
 ## Attendees
 
-The viewer count appears at the right edge of the window while streaming.
-Click the arrow (**View attendee list**) to slide open the attendee list on the
-right; click it again to close it. The list updates as viewers join and leave.
+The status at the top shows a red LED while the stream is live.
+The attendee list opens on the right by default, with the viewer count shown
+while streaming. Click the arrow to close or reopen it.
+The list updates as viewers join and leave.
 It shows Discord display names for Discord viewers and the nicknames entered
 by direct-link viewers. Each open player connection counts as a viewer.
 

@@ -129,10 +129,16 @@ updating the artwork, regenerate both with the existing container tools:
 docker compose --profile desktop run --rm --no-deps linux-build bash scripts/update-icons.sh
 ```
 
-The Windows build embeds the ICO using the MinGW resource compiler. The Linux
-archive includes the PNG and an optional `install-desktop-entry.sh` installer,
-which creates a user-local launcher and icon. Its desktop ID and the native
-window's app ID are both `gameroom` so the shell can group them together.
+The Windows build embeds the ICO using the MinGW resource compiler. On Linux,
+GUI startup registers the embedded PNG and `gameroom.desktop` under
+`XDG_DATA_HOME` (normally `~/.local/share`) before creating its window. The
+desktop ID and app ID are `gameroom`; `StartupWMClass` matches the actual
+invocation's filename for X11/XWayland, including version-named standalone
+downloads. Managed entries update after moving or renaming the executable;
+existing custom entries are preserved. `--install-desktop-entry` explicitly
+replaces the entry without opening the GUI. The archive includes a wrapper
+script and the PNG. Icon-registration failures appear in Diagnostics and do
+not prevent startup; smoke/version/capture modes do not register anything.
 
 Compiler caches, downloads, packages, and test output stay under `build/`.
 They are separate from the application's persistent user data.
