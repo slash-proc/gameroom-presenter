@@ -859,6 +859,7 @@ impl Gameroom {
     }
 
     fn stream(&mut self, ui: &mut egui::Ui) {
+        self.server_picker(ui);
         let password_ready = (1..=256).contains(&self.config.stream_password.len());
         let source_ready = !self.selecting_source
             && (self.config.settings.is_local() || !self.adding_sunshine_host)
@@ -1895,7 +1896,8 @@ impl Gameroom {
                     self.config.server.as_str()
                 };
                 egui::ComboBox::from_id_salt("saved_servers")
-                    .width((ui.available_width() - 150.0).clamp(200.0, 480.0))
+                    .width((ui.available_width() - 150.0).clamp(100.0, 480.0))
+                    .truncate()
                     .selected_text(title)
                     .show_ui(ui, |ui| {
                         for server in &self.config.servers {
@@ -2374,7 +2376,6 @@ impl Gameroom {
         }
         let frame = egui::Frame::central_panel(ui.style()).inner_margin(WINDOW_MARGIN);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            self.server_picker(ui);
             self.header(ui);
             let mut expanded = self.show_attendees;
             egui::Panel::right("attendee_drawer")
@@ -3233,13 +3234,18 @@ mod tests {
         ));
         let output = stream_frame(&ctx, &mut client, vec![]);
         assert!(has_discord(&output));
+        assert!(text_position(&output, "Capture").y < text_position(&output, "Server").y);
         assert!(text_position(&output, "Discord server").y > text_position(&output, "Server").y);
         assert!(
             text_position(&output, "Announcement Channel").y
                 < text_position(&output, "Start stream").y
         );
-        client.tab = Tab::Settings;
-        assert!(!has_discord(&stream_frame(&ctx, &mut client, vec![])));
+        for tab in [Tab::Settings, Tab::Capture, Tab::Diagnostics] {
+            client.tab = tab;
+            let output = stream_frame(&ctx, &mut client, vec![]);
+            assert!(!has_discord(&output));
+            assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Server")));
+        }
         client.tab = Tab::Stream;
         events
             .send(Event::Connection(ConnectionState::Disconnected))

@@ -33,7 +33,8 @@ Linux requires glibc 2.36 or newer, X11/XWayland, OpenGL, and
 
 ## Connect and stream
 
-1. Choose **Add server** in the **Server** list at the top. Enter the server
+1. On **Stream**, choose **Add server** in the **Server** list beneath the tabs.
+   Enter the server
    URL and one-use token from `/gameroom` in Discord or your server owner,
    then select **Pair**.
    Pairing lifetime defaults to five years; use the number and time unit to
