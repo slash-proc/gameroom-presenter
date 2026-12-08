@@ -4,8 +4,7 @@ static CONFIG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static DIRECTORY_MIGRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub const MAX_CAPTURE_DIMENSION: u32 = 8192;
 pub const MAX_CAPTURE_FPS: u32 = 240;
-// Kept in the existing host field so servers that normalize settings preserve
-// source selection in presets, saved settings, and Discord commands.
+// Capture sources are stored locally, separately from video-only presets.
 pub const LOCAL_CAPTURE_HOST: &str = "local://desktop";
 pub const LOCAL_WINDOW_PREFIX: &str = "local://window/";
 
@@ -44,6 +43,53 @@ impl Settings {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.host.is_empty(), "Enter the Sunshine address");
+        self.video_settings().validate()?;
+        if self.is_local() {
+            anyhow::ensure!(
+                self.window_target().is_none_or(|target| !target.is_empty()),
+                "Choose an application window"
+            );
+            anyhow::ensure!(
+                self.width % 2 == 0 && self.height % 2 == 0,
+                "Local capture needs even width and height"
+            );
+        }
+        Ok(())
+    }
+    pub fn video_settings(&self) -> VideoSettings {
+        VideoSettings {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            bitrate: self.bitrate,
+            codec: self.codec.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VideoSettings {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+    pub codec: String,
+}
+impl Default for VideoSettings {
+    fn default() -> Self {
+        Settings::default().video_settings()
+    }
+}
+impl VideoSettings {
+    pub fn apply_to(&self, settings: &mut Settings) {
+        settings.width = self.width;
+        settings.height = self.height;
+        settings.fps = self.fps;
+        settings.bitrate = self.bitrate;
+        settings.codec = self.codec.clone();
+    }
+    pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             (1..=MAX_CAPTURE_DIMENSION).contains(&self.width)
                 && (1..=MAX_CAPTURE_DIMENSION).contains(&self.height),
@@ -61,16 +107,6 @@ impl Settings {
             ["h264", "hevc", "av1"].contains(&self.codec.as_str()),
             "Unknown codec"
         );
-        if self.is_local() {
-            anyhow::ensure!(
-                self.window_target().is_none_or(|target| !target.is_empty()),
-                "Choose an application window"
-            );
-            anyhow::ensure!(
-                self.width % 2 == 0 && self.height % 2 == 0,
-                "Local capture needs even width and height"
-            );
-        }
         Ok(())
     }
 }
@@ -90,7 +126,7 @@ pub fn generate_stream_password() -> anyhow::Result<String> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Preset {
     pub name: String,
-    pub settings: Settings,
+    pub settings: VideoSettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,11 +146,15 @@ pub enum Theme {
 #[serde(default)]
 pub struct Config {
     pub sunshine_host: String,
+    pub sunshine_hosts: Vec<String>,
     pub theme: Theme,
     pub server: String,
     pub certificate: String,
     pub device_id: String,
     pub device_token: String,
+    pub identity: Option<crate::pairing::CertificateIdentity>,
+    pub pairing_lifetime: crate::pairing::PairingLifetime,
+    pub servers: Vec<ServerPairing>,
     pub enrollment_origin: Option<String>,
     pub device_name: String,
     pub settings: Settings,
@@ -122,16 +162,21 @@ pub struct Config {
     pub stream_password: String,
     pub allow_discord: bool,
     pub presets: Vec<Preset>,
+    pub selected_video_preset: Option<String>,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             sunshine_host: "127.0.0.1".into(),
+            sunshine_hosts: vec![],
             theme: Theme::default(),
             server: "https://localhost:18443".into(),
             certificate: String::new(),
             device_id: String::new(),
             device_token: String::new(),
+            identity: None,
+            pairing_lifetime: crate::pairing::PairingLifetime::default(),
+            servers: vec![],
             enrollment_origin: None,
             device_name: "My PC".into(),
             settings: Settings::default(),
@@ -139,6 +184,7 @@ impl Default for Config {
             stream_password: String::new(),
             allow_discord: true,
             presets: vec![],
+            selected_video_preset: None,
         }
     }
 }
@@ -195,8 +241,23 @@ impl Config {
         let mut config: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("Invalid profile at {}", path.display()))?;
         // Existing profiles stored the URL and credential side by side.
-        if config.enrollment_origin.is_none() && !config.device_token.is_empty() {
+        if config.enrollment_origin.is_none() && config.has_credentials() {
             config.enrollment_origin = Some(crate::connection::server_origin(&config.server)?);
+        }
+        config.remember_server();
+        config.discover_sunshine_hosts();
+        // Import source addresses from old full-capture presets before their
+        // retired source fields are discarded by the video-only schema.
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(presets) = value["presets"].as_array() {
+                for preset in presets {
+                    if let Some(host) = preset["settings"]["host"].as_str()
+                        && crate::sunshine::has_saved_pairing(host)
+                    {
+                        config.remember_sunshine_host(host);
+                    }
+                }
+            }
         }
         Ok(Some(config))
     }
@@ -232,7 +293,9 @@ impl Config {
         use std::io::Write;
         let result = (|| {
             let mut file = options.open(&temporary)?;
-            file.write_all(&serde_json::to_vec_pretty(self)?)?;
+            let mut saved = self.clone();
+            saved.remember_server();
+            file.write_all(&serde_json::to_vec_pretty(&saved)?)?;
             file.sync_all()?;
             drop(file);
             std::fs::rename(&temporary, target)?;
@@ -265,14 +328,140 @@ impl Config {
         Ok(builder.build()?)
     }
     pub fn enrolled_for_selected_server(&self) -> bool {
-        !self.device_token.is_empty()
+        self.has_credentials()
             && crate::connection::server_origin(&self.server)
                 .is_ok_and(|origin| self.enrollment_origin.as_deref() == Some(origin.as_str()))
     }
+    pub fn has_credentials(&self) -> bool {
+        self.identity.is_some() || !self.device_token.is_empty()
+    }
+    pub fn remember_sunshine_host(&mut self, host: &str) -> bool {
+        let Ok(host) = crate::sunshine::host_address(host) else {
+            return false;
+        };
+        if self.sunshine_hosts.contains(&host) {
+            return false;
+        }
+        self.sunshine_hosts.push(host);
+        true
+    }
+    pub fn discover_sunshine_hosts(&mut self) {
+        for host in crate::sunshine::saved_hosts().unwrap_or_default() {
+            self.remember_sunshine_host(&host);
+        }
+        let candidates = [self.sunshine_host.clone(), self.settings.host.clone()];
+        for host in candidates {
+            if crate::sunshine::has_saved_pairing(&host) {
+                self.remember_sunshine_host(&host);
+            }
+        }
+    }
+    pub fn remember_server(&mut self) {
+        if !self.enrolled_for_selected_server() {
+            return;
+        }
+        let origin = self.enrollment_origin.clone().unwrap();
+        let profile = ServerPairing {
+            origin: origin.clone(),
+            certificate: self.certificate.clone(),
+            device_id: self.device_id.clone(),
+            device_token: self.device_token.clone(),
+            identity: self.identity.clone(),
+            device_name: self.device_name.clone(),
+        };
+        if let Some(existing) = self.servers.iter_mut().find(|p| p.origin == origin) {
+            *existing = profile;
+        } else {
+            self.servers.push(profile);
+        }
+    }
+    pub fn select_server(&mut self, origin: &str) -> anyhow::Result<()> {
+        self.remember_server();
+        let profile = self
+            .servers
+            .iter()
+            .find(|p| p.origin == origin)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Unknown saved server"))?;
+        self.server = profile.origin.clone();
+        self.enrollment_origin = Some(profile.origin);
+        self.certificate = profile.certificate;
+        self.device_id = profile.device_id;
+        self.device_token = profile.device_token;
+        self.identity = profile.identity;
+        self.device_name = profile.device_name;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerPairing {
+    pub origin: String,
+    pub certificate: String,
+    pub device_id: String,
+    pub device_token: String,
+    pub identity: Option<crate::pairing::CertificateIdentity>,
+    pub device_name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnnouncementDestination {
+    pub guild_id: String,
+    pub channel_id: String,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct AnnouncementChannel {
+    pub id: String,
+    pub name: String,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct AnnouncementGuild {
+    pub id: String,
+    pub name: String,
+    pub channels: Vec<AnnouncementChannel>,
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_presets_become_video_only_and_leave_the_source_unchanged() {
+        let preset: super::Preset = serde_json::from_value(serde_json::json!({"name":"Fast HEVC","settings":{"host":"first-pc","app_id":22,"width":1920,"height":1200,"fps":120,"bitrate":30000,"codec":"hevc"}})).unwrap();
+        let mut settings = super::Settings {
+            host: "second-pc".into(),
+            app_id: Some(33),
+            ..Default::default()
+        };
+        preset.settings.apply_to(&mut settings);
+        assert_eq!(settings.host, "second-pc");
+        assert_eq!(settings.app_id, Some(33));
+        assert_eq!(settings.video_settings(), preset.settings);
+        let encoded = serde_json::to_value(preset).unwrap();
+        assert!(encoded["settings"].get("host").is_none());
+        assert!(encoded["settings"].get("app_id").is_none());
+    }
+    #[test]
+    fn saved_servers_keep_credentials_scoped_when_switching() {
+        let mut config = super::Config {
+            server: "https://first.test".into(),
+            enrollment_origin: Some("https://first.test".into()),
+            device_id: "first".into(),
+            device_token: "first-secret".into(),
+            ..Default::default()
+        };
+        config.remember_server();
+        config.server = "https://second.test".into();
+        config.enrollment_origin = Some(config.server.clone());
+        config.device_id = "second".into();
+        config.device_token = "second-secret".into();
+        config.select_server("https://first.test").unwrap();
+        assert_eq!(config.device_token, "first-secret");
+        config.select_server("https://second.test").unwrap();
+        assert_eq!(config.device_id, "second");
+        assert_eq!(config.device_token, "second-secret");
+        assert_eq!(config.servers.len(), 2);
+        assert!(config.select_server("https://unknown.test").is_err());
+        assert_eq!(config.device_token, "second-secret");
+    }
     #[test]
     fn local_settings_round_trip_through_existing_server_fields() {
         let local = super::Settings::default();

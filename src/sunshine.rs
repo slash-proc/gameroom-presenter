@@ -11,7 +11,10 @@ use openssl::{
     symm::{Cipher, Crypter, Mode},
     x509::{X509, X509NameBuilder},
 };
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 static IDENTITY_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub struct Sunshine {
@@ -40,6 +43,15 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     openssl::rand::rand_bytes(&mut b)?;
     Ok(b)
 }
+pub fn generate_pairing_pin() -> Result<String> {
+    loop {
+        let value = u16::from_be_bytes(random::<2>()?);
+        // Rejection sampling keeps all four-digit PINs equally likely.
+        if value < 60_000 {
+            return Ok(format!("{:04}", value % 10_000));
+        }
+    }
+}
 fn fields(text: &str) -> Result<HashMap<String, String>> {
     let doc = roxmltree::Document::parse(text)?;
     let root = doc.root_element();
@@ -58,18 +70,67 @@ fn field<'a>(f: &'a HashMap<String, String>, name: &str, default: &'a str) -> &'
     f.get(name).map(String::as_str).unwrap_or(default)
 }
 
+pub fn host_address(host: &str) -> Result<String> {
+    ensure!(
+        !host.contains('/') && !host.contains('@'),
+        "Enter a Sunshine hostname or IP address"
+    );
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    ensure!(
+        !host.is_empty() && !host.chars().any(char::is_whitespace),
+        "Enter a Sunshine hostname or IP address"
+    );
+    Ok(host.into())
+}
+fn host_directory(root: &Path, host: &str) -> Result<PathBuf> {
+    let host = host_address(host)?;
+    let safe = hex::encode(openssl::sha::sha256(host.as_bytes()));
+    Ok(root.join(&safe[..16]))
+}
+pub fn has_saved_pairing(host: &str) -> bool {
+    host_directory(&directory().join("pairing"), host)
+        .is_ok_and(|path| path.join("sunshine.crt").is_file() && path.join("client.key").is_file())
+}
+pub fn saved_hosts() -> Result<Vec<String>> {
+    read_saved_hosts(&directory().join("pairing"))
+}
+fn read_saved_hosts(root: &Path) -> Result<Vec<String>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error.into()),
+    };
+    let mut hosts = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir()
+            || !entry.path().join("sunshine.crt").is_file()
+            || !entry.path().join("client.key").is_file()
+        {
+            continue;
+        }
+        let Ok(host) = std::fs::read_to_string(entry.path().join("host")) else {
+            continue;
+        };
+        let Ok(host) = host_address(&host) else {
+            continue;
+        };
+        if host_directory(root, &host)? == entry.path() {
+            hosts.push(host);
+        }
+    }
+    hosts.sort();
+    hosts.dedup();
+    Ok(hosts)
+}
+
 impl Sunshine {
     pub fn new(host: &str) -> Result<Self> {
         let _lock = IDENTITY_WRITE
             .lock()
             .map_err(|_| anyhow::anyhow!("Pairing identity writer is unavailable"))?;
-        ensure!(
-            !host.contains('/') && !host.contains('@'),
-            "Enter a Sunshine hostname or IP address"
-        );
-        let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-        let safe = hex::encode(openssl::sha::sha256(host.as_bytes()));
-        let path = directory().join("pairing").join(&safe[..16]);
+        let host = host_address(host)?;
+        let path = host_directory(&directory().join("pairing"), &host)?;
         std::fs::create_dir_all(&path)?;
         #[cfg(unix)]
         {
@@ -110,6 +171,9 @@ impl Sunshine {
         }
         if !path.join("unique-id").exists() {
             std::fs::write(path.join("unique-id"), hex::encode(random::<8>()?))?;
+        }
+        if path.join("sunshine.crt").is_file() {
+            std::fs::write(path.join("host"), &host)?;
         }
         Ok(Self {
             host: host.into(),
@@ -303,6 +367,7 @@ impl Sunshine {
         self.step(vec![("phrase", "pairchallenge".into())], true)
             .await?;
         std::fs::write(self.path.join("sunshine.crt"), pem)?;
+        std::fs::write(self.path.join("host"), &self.host)?;
         Ok(())
     }
     pub async fn launch(&mut self, s: &Settings, launch_params: &str) -> Result<Launch> {
@@ -464,6 +529,34 @@ fn parse_applications(xml: &str) -> Result<Vec<Application>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saved_host_catalog_requires_matching_identity_and_pin() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("build/tests")
+            .join(format!("sunshine-hosts-{}", uuid::Uuid::new_v4()));
+        for host in ["gaming-pc", "192.0.2.10", "unpaired-pc"] {
+            let path = super::host_directory(&root, host).unwrap();
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("host"), host).unwrap();
+            std::fs::write(path.join("client.key"), b"fixture").unwrap();
+            if host != "unpaired-pc" {
+                std::fs::write(path.join("sunshine.crt"), b"fixture").unwrap();
+            }
+        }
+        assert_eq!(
+            super::read_saved_hosts(&root).unwrap(),
+            ["192.0.2.10", "gaming-pc"]
+        );
+        std::fs::write(
+            super::host_directory(&root, "gaming-pc")
+                .unwrap()
+                .join("host"),
+            "wrong-pc",
+        )
+        .unwrap();
+        assert_eq!(super::read_saved_hosts(&root).unwrap(), ["192.0.2.10"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn application_list_keeps_all_names_and_ids() {
         let apps = super::parse_applications(r#"<root status_code="200"><App><ID>10</ID><AppTitle>Desktop</AppTitle></App><App><ID>20</ID><AppTitle>Game &amp; Tools</AppTitle></App><App><ID>30</ID><AppTitle>Steam</AppTitle></App></root>"#).unwrap();

@@ -60,11 +60,13 @@ jobs:
     env:
       BUILD_LABEL: ${{ github.ref_name }}
       GAMEROOM_VERSION: ${{ needs.validate.outputs.version }}
+      GAMEROOM_BUILD_NUMBER: ${{ github.run_number }}
       TMPDIR: ${{ github.workspace }}/build/tmp
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Prepare build directory
         run: |
           mkdir -p build/tmp

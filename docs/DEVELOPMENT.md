@@ -154,6 +154,32 @@ test with `-- --ignored`. These fixtures are test artifacts, not build inputs.
 
 ## Smoke checks
 
+Presenter pairing uses ML-DSA-87 CSRs and server-issued certificates. Both native
+platforms statically link the verified OpenSSL 3.5.10 source pinned in
+`dependencies.json`. The Linux build initializes it with
+`scripts/build-openssl-linux.sh`; run the normal Compose build before direct
+Cargo commands so the private OpenSSL prefix exists. Development images select
+that prefix rather than the distribution's older OpenSSL.
+
+The v2 control exchange uploads no capture source, encoder settings, or presets.
+Start and reconfigure requests retain their settings locally and accept only a
+matching request/room response. Each control and ingest connection obtains a new
+challenge, signs its exact decoded bytes, exchanges the proof for a single-use
+route-bound upgrade grant, and validates HTTPS with the selected server's trust
+configuration. Revoked/expired pairing failures stop automatic reconnect.
+Saved profiles bind credentials and trusted CA paths to individual HTTPS origins.
+
+`examples/pairing-smoke.rs` exercises the real worker against an isolated server
+fixture. Mount that fixture read-only with the existing `native-smoke` service;
+set `GAMEROOM_PAIRING_FIXTURE=/smoke-input` and use a disposable `GAMEROOM_DATA`.
+It checks enrollment, control authentication, channel preselection, saving None,
+saving a channel, credential persistence and reconnect. With
+`GAMEROOM_PAIRING_REUSE=1` it uses the saved fixture identity; with
+`GAMEROOM_PAIRING_PUBLISH=1` it also starts, reconfigures and stops a local
+H.264 stream. Run that mode under a disposable Xvfb desktop, never a user's
+session. The fixture's external Discord API must be mocked. These checks do not
+establish hybrid post-quantum TLS negotiation on every operating system or proxy.
+
 The Linux builder runs `--smoke-test` automatically. It checks startup
 configuration and the bundled PipeWire client runtime without opening a window
 or capturing a desktop. The PipeWire check creates a context, opens a local
@@ -195,8 +221,22 @@ Separate Linux runners build the Linux and Windows packages through Compose.
 The builds need no Sunshine host, Discord token, or private credentials. CI
 passes the tag version to Rust through `GAMEROOM_VERSION`. The version appears
 in the binary, `--version` output, and its smoke-test result. Packages include
-`VERSION.txt`. Local builds use the version in `Cargo.toml` unless explicitly
-overridden; release builds do not rewrite manifests or lockfiles.
+`VERSION.txt`. Release builds do not rewrite manifests or lockfiles.
+
+Local builds use the highest stable tag reachable from the checkout, increment
+its patch number, and add an alpha build number plus the short source SHA:
+after `v0.2.3`, the first build is `0.2.4-alpha1+abcdef0`. Uncommitted tracked
+or untracked source changes add `.dirty`. The shared Linux/Windows counter is
+stored under `build/local-version/` and increments for each package build,
+including simultaneous builds. A new base version starts a new counter.
+Direct Cargo builds use the same resolver when Cargo recompiles the package.
+
+`GAMEROOM_VERSION` overrides the entire version, as it does for release tags.
+`GAMEROOM_BUILD_NUMBER` can supply the alpha build number without advancing the
+local counter; main-branch CI uses its workflow run number for both platforms.
+Builds need fetched stable tags, or an explicit version override. Check the
+resolver in the existing tooling container with
+`docker compose --profile tools run --rm tooling bash scripts/test-build-version.sh`.
 
 After both platforms build for a release tag, the workflow publishes these
 GitHub Release assets:

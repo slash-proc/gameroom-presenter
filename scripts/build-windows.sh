@@ -2,6 +2,9 @@
 set -euo pipefail
 cd /workspace
 mkdir -p build/tmp build/downloads build/openssl-windows
+GAMEROOM_VERSION=$(bash scripts/build-version.sh)
+export GAMEROOM_VERSION
+echo "Building Gameroom $GAMEROOM_VERSION"
 read -r openssl_version openssl_sha256 < <(jq -er '.desktop | [.windows_openssl, .windows_openssl_sha256] | @tsv' dependencies.json)
 if [[ ! "$openssl_version" =~ ^3\.5\.[0-9]+$ || ! "$openssl_sha256" =~ ^[0-9a-f]{64}$ ]]; then
   echo 'Invalid OpenSSL source pin' >&2
@@ -47,10 +50,7 @@ cargo build --locked --manifest-path Cargo.toml --release --target x86_64-pc-win
 rm -rf build/windows
 mkdir -p build/windows
 cp build/windows-target/x86_64-pc-windows-gnu/release/Gameroom.exe build/windows/
-version="${GAMEROOM_VERSION:-}"
-if [ -z "$version" ]; then
-  version=$(cargo metadata --offline --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "gameroom") | .version')
-fi
+version="$GAMEROOM_VERSION"
 printf 'Gameroom %s\n' "$version" > build/windows/VERSION.txt
 cp LICENSE build/windows/LICENSE.txt
 cp THIRD_PARTY.md build/windows/THIRD_PARTY.txt

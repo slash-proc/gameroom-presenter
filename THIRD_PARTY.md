@@ -22,8 +22,8 @@ Dependencies and provenance:
   Media Foundation and WASAPI, and includes no additional audio/input driver.
 - The native Rust GUI uses eframe/egui, Tokio, reqwest/native-tls,
   tokio-tungstenite, and OpenSSL. Resolved dependencies are pinned in
-  `Cargo.lock`. The Windows build uses OpenSSL 3.5.10; the Linux package bundles
-  Debian Bookworm's supported OpenSSL 3 libraries. OpenSSL and Moonlight license
+  `Cargo.lock`. Both builds statically link pinned OpenSSL 3.5.10, including
+  ML-DSA-87 for presenter pairing. OpenSSL and Moonlight license
   files are included in release packages alongside Sunshine, FFmpeg, x264,
   Opus and NVIDIA header notices.
 

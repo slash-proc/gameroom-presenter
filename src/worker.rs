@@ -1,12 +1,14 @@
 use crate::{
-    connection::{ServerSession, server_origin},
+    connection::{AuthFailure, ServerSession, response_json, server_origin},
     model::{Config, Settings},
     sunshine::Sunshine,
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Stdio, sync::mpsc as stdmpsc, time::Duration};
+use std::{
+    collections::HashMap, path::PathBuf, process::Stdio, sync::mpsc as stdmpsc, time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot},
@@ -42,6 +44,8 @@ pub enum Command {
         stream_password: String,
     },
     Sync(Config),
+    ListAnnouncementChannels,
+    SetAnnouncementChannel(Option<crate::model::AnnouncementDestination>),
 }
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -60,6 +64,7 @@ pub enum Event {
     Pin(String),
     Paired(String),
     CaptureCodec(String),
+    ActiveSettings(Settings),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -181,8 +186,7 @@ fn emit(tx: &stdmpsc::Sender<Event>, event: Event) {
     let _ = tx.send(event);
 }
 fn hello(config: &Config, session: &ServerSession) -> Value {
-    json!({"type":"hello","device_id":session.device_id,"name":config.device_name,
-    "settings":config.settings,"saved":config.save_settings,"presets":config.presets,"allow_discord":config.allow_discord,
+    json!({"type":"hello","protocol_version":2,"device_id":session.device_id,
     "stream_password":config.stream_password})
 }
 async fn send(socket: &mut Socket, value: Value) -> Result<()> {
@@ -199,6 +203,12 @@ const RECONNECT_ATTEMPTS: u8 = 3;
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 
 fn credentials_rejected(error: &anyhow::Error) -> bool {
+    if error
+        .downcast_ref::<AuthFailure>()
+        .is_some_and(AuthFailure::terminal)
+    {
+        return true;
+    }
     matches!(
         error.downcast_ref::<WebSocketError>(),
         Some(WebSocketError::Http(response)) if matches!(response.status().as_u16(), 401 | 403)
@@ -211,18 +221,41 @@ fn connection_failed(events: &stdmpsc::Sender<Event>, message: String) {
 }
 
 async fn connect(session: &ServerSession, path: &str) -> Result<Socket> {
-    let mut request = session.ws_url(path)?.as_str().into_client_request()?;
-    request.headers_mut().insert(
-        "Authorization",
-        format!("Bearer {}", session.token).parse()?,
-    );
-    let connector = tokio_tungstenite::Connector::NativeTls(session.tls.clone());
-    let (socket, _) = tokio::time::timeout(
-        Duration::from_secs(20),
-        connect_async_tls_with_config(request, None, true, Some(connector)),
-    )
-    .await??;
-    Ok(socket)
+    for attempt in 0..2 {
+        let authorization = match session.authorization(path).await {
+            Err(error)
+                if attempt == 0
+                    && error
+                        .downcast_ref::<AuthFailure>()
+                        .is_some_and(|e| !e.terminal()) =>
+            {
+                continue;
+            }
+            result => result?,
+        };
+        let mut request = session.ws_url(path)?.as_str().into_client_request()?;
+        request
+            .headers_mut()
+            .insert("Authorization", authorization.parse()?);
+        let connector = tokio_tungstenite::Connector::NativeTls(session.tls.clone());
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            connect_async_tls_with_config(request, None, true, Some(connector)),
+        )
+        .await?;
+        match result {
+            Ok((socket, _)) => return Ok(socket),
+            Err(WebSocketError::Http(response))
+                if attempt == 0
+                    && session.identity.is_some()
+                    && response.status().as_u16() == 401 =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("Connection authentication failed")
 }
 async fn stop(stream: &mut Option<Stream>) {
     if let Some(mut current) = stream.take() {
@@ -255,6 +288,8 @@ async fn run(
     let mut selection_generation = 0u64;
     let mut selecting: Option<JoinHandle<()>> = None;
     let mut prepared_source: Option<PreparedCapture> = None;
+    let mut pending_actions: HashMap<String, (String, Settings)> = HashMap::new();
+    let mut announcement_requests: HashMap<String, &'static str> = HashMap::new();
     loop {
         tokio::select! {
             Some((generation, result)) = selected_rx.recv() => {
@@ -301,6 +336,7 @@ async fn run(
                         });
                     }
                     Command::Connect(next_config) => {
+                        pending_actions.clear(); announcement_requests.clear();
                         let next_session = match ServerSession::new(&next_config) {
                             Ok(session) => session,
                             Err(error) => {
@@ -325,7 +361,7 @@ async fn run(
                             }
                             Err(error) if credentials_rejected(&error) => {
                                 session = None;
-                                connection_failed(&events, "Credentials rejected. Enter a new token.".into());
+                                connection_failed(&events, format!("Pairing rejected. Run /gameroom in Discord to pair again. {error:#}"));
                                 continue;
                             }
                             Err(_) => {
@@ -336,6 +372,7 @@ async fn run(
                         session = Some(next_session);
                     }
                     Command::Disconnect => {
+                        pending_actions.clear(); announcement_requests.clear();
                         session = None;
                         stop(&mut stream).await;
                         close_control(&mut socket).await;
@@ -371,12 +408,15 @@ async fn run(
                         }
                         let result:Result<(Config,Value)>=async {
                             let origin = server_origin(&c.server)?;
+                            let (private_key_pem, csr_pem) = crate::pairing::new_request()?;
                             let response=c.http()?.post(format!("{origin}/api/devices"))
-                                .json(&json!({"enrollment_token":enrollment_token})).send().await?;
-                            let status=response.status();let value:Value=response.json().await?;
-                            ensure!(status.is_success(),"{}",value.get("error").and_then(Value::as_str).unwrap_or("Enrollment failed"));
+                                .json(&json!({"enrollment_token":enrollment_token,"csr_pem":csr_pem,"validity":c.pairing_lifetime})).send().await?;
+                            let value = response_json(response).await?;
                             let mut c=c;c.device_id=value["device_id"].as_str().context("Missing device ID")?.into();
-                            c.device_token=value["device_token"].as_str().context("Missing device token")?.into();
+                            let identity = crate::pairing::CertificateIdentity { private_key_pem, certificate_pem:value["certificate_pem"].as_str().context("Server does not support certificate pairing")?.into(), issuer_certificate_pem:Some(value["issuer_certificate_pem"].as_str().context("Missing pairing issuer certificate")?.into()), expires_at:value["expires_at"].as_i64().context("Missing certificate expiration")? };
+                            identity.key()?;
+                            ensure!(!identity.expired(), "Server issued an expired certificate");
+                            c.identity = Some(identity); c.device_token.clear();
                             c.enrollment_origin = Some(origin);
                             if value["name_locked"] == true
                                 && let Some(name) = value["name"].as_str().filter(|name| !name.trim().is_empty()) {
@@ -391,7 +431,7 @@ async fn run(
                                     emit(&events,Event::State(json!({"type":"presenter_name","name":identity["name"],"name_locked":identity["name_locked"]})));
                                 }
                                 emit(&events, Event::Config(enrolled));
-                                emit(&events, Event::Status("Enrolled".into()));
+                                emit(&events, Event::Status("Paired".into()));
                                 if let Err(error) = config.save() {
                                     emit(&events, Event::Log(format!("Profile: Enrollment saved in memory only. {error:#}")));
                                 }
@@ -430,29 +470,43 @@ async fn run(
                         config.settings=settings.clone();config.save_settings=save_settings;config.stream_password=stream_password.clone();
                         if let Err(e)=config.save(){emit(&events,Event::Log(e.to_string()));}
                         if let Some(ws)=socket.as_mut(){
-                            if let Err(e)=send(ws,json!({"type":"action","request_id":uuid::Uuid::new_v4().to_string(),"action":action,"settings":settings,"save_settings":save_settings,"stream_password":stream_password})).await {emit(&events,Event::Log(e.to_string()));}
+                            let request_id = uuid::Uuid::new_v4().to_string();
+                            pending_actions.insert(request_id.clone(), (action.clone(), settings));
+                            if let Err(e)=send(ws,json!({"type":"action","request_id":request_id,"action":action,"stream_password":stream_password})).await {pending_actions.remove(&request_id);emit(&events,Event::Log(format!("Server: {e}")));}
                         } else {emit(&events,Event::Log("Connect this relay before sending controls".into()));}
+                    }
+                    Command::ListAnnouncementChannels | Command::SetAnnouncementChannel(_) => {
+                        let (action, destination) = match command { Command::SetAnnouncementChannel(destination) => ("set_announcement_channel", serde_json::to_value(destination).unwrap()), _ => ("list_announcement_channels", Value::Null) };
+                        if let Some(ws) = socket.as_mut() {
+                            let id = uuid::Uuid::new_v4().to_string();
+                            announcement_requests.insert(id.clone(), action);
+                            let mut request = json!({"type":"action","request_id":id,"action":action});
+                            if action == "set_announcement_channel" { request["destination"] = destination; }
+                            if let Err(error) = send(ws, request).await { announcement_requests.remove(&id);emit(&events, Event::Log(format!("Server: {error}"))); }
+                        }
                     }
                 }
             }
             message=async {match socket.as_mut(){Some(ws)=>ws.next().await,None=>std::future::pending().await}}=>{
                 match message {
                     Some(Ok(Message::Text(text)))=>{
-                        let Ok(value)=serde_json::from_str::<Value>(&text) else {continue};
+                        let Ok(mut value)=serde_json::from_str::<Value>(&text) else {continue};
                         if value["type"]=="command" {
                             let request=value["request_id"].as_str().unwrap_or("").to_string();let action=value["action"].as_str().unwrap_or("");
+                            let Some((expected, settings)) = pending_actions.get(&request).cloned() else { emit(&events, Event::Log("Server: Ignored unsolicited capture command".into())); continue; };
+                            if expected != action { emit(&events, Event::Log("Server: Ignored mismatched capture response".into())); continue; }
+                            pending_actions.remove(&request);
                             match action {
                                 "start"|"settings"=>{
                                     let result:Result<(Settings,String)>=async {
-                                        let settings:Settings=serde_json::from_value(value["settings"].clone())?;settings.validate()?;
+                                        settings.validate()?;
                                         let room=value["room_id"].as_str().context("Missing stream room")?.to_string();Ok((settings,room))
                                     }.await;
                                     match result {
                                         Ok((settings,room))=>{
                                             let allow_restore = action == "settings" && stream.is_some() && config.settings.window_target() == Some("picker");
-                                            stop(&mut stream).await;config.settings=settings.clone();
-                                            if let Some(save)=value["save_settings"].as_bool(){config.save_settings=save;}
-                                            let _=config.save();emit(&events,Event::Config(config.clone()));emit(&events,Event::Status("Starting stream".into()));
+                                            stop(&mut stream).await;
+                                            emit(&events,Event::ActiveSettings(settings.clone()));emit(&events,Event::Status("Starting stream".into()));
                                             let Some(active) = session.clone() else { continue };
                                             let (cancel,receive)=oneshot::channel();let events=events.clone();let tx=finished_tx.clone();
                                             let stream_request=request.clone();
@@ -468,6 +522,10 @@ async fn run(
                                 _=>emit(&events,Event::Log(format!("Unknown command: {action}"))),
                             }
                         } else {
+                            if value["type"] == "result" && let Some(id) = value["request_id"].as_str().map(str::to_owned) {
+                                pending_actions.remove(&id);
+                                if let Some(action) = announcement_requests.remove(&id) { value["action"] = action.into(); }
+                            }
                             if value["name_locked"] == true
                                 && let Some(name) = value["name"].as_str().filter(|name| !name.trim().is_empty())
                                 && config.device_name != name {
@@ -488,8 +546,16 @@ async fn run(
                             }
                         }
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                    Some(Ok(Message::Close(frame))) => {
+                        if let Some(frame) = frame && u16::from(frame.code) == 1008 && matches!(frame.reason.as_str(), "credential_expired" | "credential_revoked" | "pairing_required") {
+                            session = None;
+                            connection_failed(&events, AuthFailure(frame.reason.to_string()).to_string());
+                        }
+                        socket = None; pending_actions.clear(); announcement_requests.clear(); stop(&mut stream).await;
+                    }
+                    Some(Err(_)) | None => {
                         socket = None;
+                        pending_actions.clear(); announcement_requests.clear();
                         stop(&mut stream).await;
                     }
                     _=>{}
@@ -511,7 +577,7 @@ async fn run(
                         }
                         Err(error) if credentials_rejected(&error) => {
                             session = None;
-                            connection_failed(&events, "Credentials rejected. Enter a new token.".into());
+                            connection_failed(&events, format!("Pairing rejected. Run /gameroom in Discord to pair again. {error:#}"));
                         }
                         Err(error) if retries_left == 0 => {
                             session = None;
@@ -562,6 +628,31 @@ async fn close_control(socket: &mut Option<Socket>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn control_hello_keeps_capture_settings_and_presets_local() {
+        let config = Config {
+            server: "https://example.test".into(),
+            enrollment_origin: Some("https://example.test".into()),
+            device_token: "legacy-admin-test".into(),
+            identity: Some(crate::pairing::test_identity()),
+            ..Config::default()
+        };
+        let value = hello(&config, &ServerSession::new(&config).unwrap());
+        assert_eq!(value["protocol_version"], 2);
+        for field in [
+            "settings",
+            "presets",
+            "saved",
+            "allow_discord",
+            "host",
+            "app_id",
+        ] {
+            assert!(
+                value.get(field).is_none(),
+                "Control hello disclosed {field}"
+            );
+        }
+    }
     use super::*;
 
     #[cfg(target_os = "linux")]
@@ -670,6 +761,8 @@ mod tests {
             origin: format!("https://{address}"),
             device_id: "test".into(),
             token: "test".into(),
+            identity: None,
+            http: reqwest::Client::new(),
             tls: tls.build().unwrap(),
         };
         let mut settings = Settings {
@@ -765,6 +858,7 @@ mod tests {
             enrollment_origin: Some(server.clone()),
             device_id: "presenter".into(),
             device_token: "test-device-token".into(),
+            identity: Some(crate::pairing::test_identity()),
             server,
             ..Config::default()
         };

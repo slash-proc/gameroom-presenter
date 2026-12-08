@@ -9,6 +9,7 @@ x-linux: &linux
     - .:/workspace
   environment:
     GAMEROOM_VERSION: ${GAMEROOM_VERSION:-}
+    GAMEROOM_BUILD_NUMBER: ${GAMEROOM_BUILD_NUMBER:-}
 
 services:
   linux-build:
@@ -54,6 +55,7 @@ services:
       - .:/workspace
     environment:
       GAMEROOM_VERSION: ${GAMEROOM_VERSION:-}
+      GAMEROOM_BUILD_NUMBER: ${GAMEROOM_BUILD_NUMBER:-}
 
   windows-wine:
     image: gameroom-wine-check:local

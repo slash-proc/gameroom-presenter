@@ -179,6 +179,17 @@ struct Gameroom {
     logs: VecDeque<String>,
     notice: String,
     smoke_frames: Option<u32>,
+    adding_server: bool,
+    pairing_server_url: String,
+    pairing_certificate: String,
+    announcement_guilds: Vec<gameroom::model::AnnouncementGuild>,
+    announcement_destination: Option<gameroom::model::AnnouncementDestination>,
+    announcement_guild: String,
+    announcement_loading: bool,
+    adding_sunshine_host: bool,
+    sunshine_address: String,
+    sunshine_pairing_pending: Option<String>,
+    adding_preset: bool,
 }
 
 impl Gameroom {
@@ -200,21 +211,57 @@ impl Gameroom {
         }
         let mut app = Self::with_channels(config, commands, events);
         app.seed_display_settings = seed_display_settings;
+        if app.config.enrolled_for_selected_server() {
+            app.connect();
+        }
         if let Some(error) = load_error {
             app.notice = error;
         }
         app
     }
 
-    fn with_channels(config: Config, commands: Sender<Command>, events: Receiver<Event>) -> Self {
+    fn with_channels(
+        mut config: Config,
+        commands: Sender<Command>,
+        events: Receiver<Event>,
+    ) -> Self {
+        config.remember_server();
+        config.discover_sunshine_hosts();
+        let remote_host = if config.settings.is_local() {
+            &config.sunshine_host
+        } else {
+            &config.settings.host
+        };
+        let adding_sunshine_host = !config.sunshine_hosts.contains(remote_host);
+        let adding_server = !config.enrolled_for_selected_server();
+        let pairing_server_url = String::new();
+        let pairing_certificate = config.certificate.clone();
         let app_id = config
             .settings
             .app_id
             .map(|n| n.to_string())
             .unwrap_or_default();
+        let (pin, pin_error) = match gameroom::sunshine::generate_pairing_pin() {
+            Ok(pin) => (pin, String::new()),
+            Err(error) => (
+                String::new(),
+                format!("Pairing: Could not generate a PIN: {error}"),
+            ),
+        };
         Self {
             config,
             appearance: theme::Appearance::default(),
+            adding_server,
+            pairing_server_url,
+            pairing_certificate,
+            announcement_guilds: vec![],
+            announcement_destination: None,
+            announcement_guild: String::new(),
+            announcement_loading: false,
+            adding_sunshine_host,
+            sunshine_address: String::new(),
+            sunshine_pairing_pending: None,
+            adding_preset: false,
             commands,
             events,
             tab: Tab::Stream,
@@ -239,7 +286,7 @@ impl Gameroom {
             selection_title: String::new(),
             watch_url: String::new(),
             link_code: String::new(),
-            pin: "1234".into(),
+            pin,
             paired_host: None,
             show_stream_password: false,
             password_draft: None,
@@ -250,7 +297,7 @@ impl Gameroom {
             preset_name: String::new(),
             app_id,
             logs: VecDeque::new(),
-            notice: String::new(),
+            notice: pin_error,
             smoke_frames: std::env::args()
                 .any(|arg| arg == "--ui-smoke-test")
                 .then_some(0),
@@ -408,7 +455,12 @@ impl Gameroom {
                     // Keep edits made while the worker was redeeming the token.
                     self.config.device_id = config.device_id;
                     self.config.device_token = config.device_token;
+                    self.config.identity = config.identity;
+                    self.config.certificate = config.certificate;
+                    self.config.server = config.server;
                     self.config.enrollment_origin = config.enrollment_origin;
+                    self.config.remember_server();
+                    self.adding_server = false;
                     self.enrollment_token.clear();
                     self.finish_enrollment();
                     self.connect();
@@ -432,7 +484,15 @@ impl Gameroom {
                     }
                     self.connection_state = state;
                     self.connected = state == ConnectionState::Connected;
+                    if self.connected {
+                        self.announcement_loading = true;
+                        self.send(Command::ListAnnouncementChannels);
+                    }
                     if !self.connected {
+                        self.announcement_guilds.clear();
+                        self.announcement_destination = None;
+                        self.announcement_guild.clear();
+                        self.announcement_loading = false;
                         self.room_id = None;
                         self.viewers = None;
                         self.live = false;
@@ -443,6 +503,10 @@ impl Gameroom {
                     }
                 }
                 Event::Status(status) => match status.as_str() {
+                    "Pairing failed" => {
+                        self.sunshine_pairing_pending = None;
+                        self.reset_sunshine_pin();
+                    }
                     "Starting stream" => self.update_stream_status("starting"),
                     "Live" => self.update_stream_status("live"),
                     "Ready" => self.update_stream_status("stopped"),
@@ -481,10 +545,18 @@ impl Gameroom {
                 Event::Pin(message) => {
                     self.notice = format!(
                         "Open Sunshine → PIN on {} and enter {}.",
-                        self.config.settings.host, message
+                        self.sunshine_pairing_pending
+                            .as_deref()
+                            .unwrap_or(&self.config.settings.host),
+                        message
                     )
                 }
                 Event::Paired(host) => {
+                    if self.sunshine_pairing_pending.as_deref() == Some(host.as_str()) {
+                        self.sunshine_pairing_pending = None;
+                        self.reset_sunshine_pin();
+                    }
+                    self.config.remember_sunshine_host(&host);
                     if host == self.config.settings.host
                         && (self.notice.starts_with("Open Sunshine → PIN")
                             || self.notice.starts_with("Pairing:"))
@@ -492,13 +564,66 @@ impl Gameroom {
                         self.notice.clear();
                     }
                     if host == self.config.settings.host && !self.config.settings.is_local() {
+                        if !self.adding_sunshine_host
+                            || gameroom::sunshine::host_address(&self.sunshine_address)
+                                .ok()
+                                .as_deref()
+                                == Some(host.as_str())
+                        {
+                            self.adding_sunshine_host = false;
+                        }
+                        self.config.sunshine_host = host.clone();
                         self.applications_loading = Some(host.clone());
                         self.send(Command::ListApplications(host.clone()));
                     }
-                    self.paired_host = Some(host);
+                    if host == self.config.settings.host
+                        || (self.config.settings.is_local() && host == self.config.sunshine_host)
+                    {
+                        self.paired_host = Some(host);
+                    }
                 }
                 Event::CaptureCodec(codec) => self.capture_codec = Some(codec),
+                Event::ActiveSettings(settings) => self.active_settings = Some(settings),
                 Event::State(state) => {
+                    if matches!(
+                        state["action"].as_str(),
+                        Some("list_announcement_channels" | "set_announcement_channel")
+                    ) {
+                        self.announcement_loading = false;
+                        if state["ok"] != false {
+                            if let Some(guilds) = state.get("guilds") {
+                                match serde_json::from_value(guilds.clone()) {
+                                    Ok(guilds) => self.announcement_guilds = guilds,
+                                    Err(_) => {
+                                        self.notice =
+                                            "Server: Invalid announcement channel list".into();
+                                        continue;
+                                    }
+                                }
+                            }
+                            self.announcement_destination =
+                                serde_json::from_value(state["destination"].clone())
+                                    .ok()
+                                    .flatten();
+                            if state["action"] == "list_announcement_channels" {
+                                self.announcement_guild = self
+                                    .announcement_destination
+                                    .as_ref()
+                                    .map(|d| d.guild_id.clone())
+                                    .unwrap_or_default();
+                            }
+                        } else {
+                            self.notice = state["message"]
+                                .as_str()
+                                .or_else(|| state["error"].as_str())
+                                .unwrap_or("Could not update Discord announcement settings")
+                                .into();
+                        }
+                        continue;
+                    }
+                    if state["type"] == "announcement" && state["status"] == "unavailable" {
+                        self.notice = "Discord announcement unavailable. You can still copy the viewing link.".into();
+                    }
                     if let Some(locked) = state["name_locked"].as_bool() {
                         if !locked {
                             self.managed_name = None;
@@ -680,6 +805,7 @@ impl Gameroom {
     fn stream(&mut self, ui: &mut egui::Ui) {
         let password_ready = (1..=256).contains(&self.config.stream_password.len());
         let source_ready = !self.selecting_source
+            && (self.config.settings.is_local() || !self.adding_sunshine_host)
             && (self.config.settings.window_target() != Some("picker") || self.selection_ready);
         let streaming = self.live || self.busy;
         let (status, color) = if self.live {
@@ -693,18 +819,6 @@ impl Gameroom {
         };
         section_heading(ui, "Stream", status, color);
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                label(ui, "Preset");
-                if streaming {
-                    let settings = self
-                        .active_settings
-                        .as_ref()
-                        .unwrap_or(&self.config.settings);
-                    ui.label(self.preset_for(settings));
-                } else {
-                    self.preset_picker(ui);
-                }
-            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
                 if streaming {
                     if ui.button("Stop stream").clicked() {
@@ -731,7 +845,14 @@ impl Gameroom {
         } else if !password_ready && !streaming {
             ui.label(RichText::new("Set a stream password to start.").weak());
         } else if !source_ready && !streaming {
-            ui.label(RichText::new("Choose a window in Capture before starting.").weak());
+            ui.label(
+                RichText::new(if self.config.settings.is_local() {
+                    "Choose a window in Capture before starting."
+                } else {
+                    "Choose a Sunshine host in Capture before starting."
+                })
+                .weak(),
+            );
         }
 
         let settings = self
@@ -805,8 +926,6 @@ impl Gameroom {
             });
         }
         self.password(ui);
-        ui.separator();
-        self.relay(ui);
     }
 
     fn password(&mut self, ui: &mut egui::Ui) {
@@ -887,43 +1006,77 @@ impl Gameroom {
     }
 
     fn preset_for(&self, settings: &Settings) -> &str {
+        let video = settings.video_settings();
         self.config
             .presets
             .iter()
-            .find(|preset| &preset.settings == settings)
+            .find(|preset| {
+                self.config.selected_video_preset.as_deref() == Some(preset.name.as_str())
+                    && preset.settings == video
+            })
+            .or_else(|| {
+                self.config
+                    .presets
+                    .iter()
+                    .find(|preset| preset.settings == video)
+            })
             .map_or("Custom settings", |preset| preset.name.as_str())
     }
 
     fn preset_picker(&mut self, ui: &mut egui::Ui) {
         let mut selected = None;
+        let mut add = false;
+        let mut delete = false;
+        let current = self.preset_for(&self.config.settings).to_owned();
         egui::ComboBox::from_id_salt("preset")
-            .selected_text(self.preset_for(&self.config.settings))
-            .width(210.0)
+            .selected_text(if self.adding_preset {
+                "Add preset"
+            } else {
+                &current
+            })
+            .width((ui.available_width() - 150.0).clamp(200.0, 480.0))
             .show_ui(ui, |ui| {
-                if self.config.presets.is_empty() {
-                    ui.label("No saved presets");
-                }
                 for (index, preset) in self.config.presets.iter().enumerate() {
                     if ui
-                        .selectable_label(preset.settings == self.config.settings, &preset.name)
+                        .selectable_label(
+                            !self.adding_preset && preset.name == current,
+                            &preset.name,
+                        )
                         .clicked()
                     {
                         selected = Some(index);
                     }
                 }
+                if !self.config.presets.is_empty() {
+                    ui.separator();
+                }
+                add = ui
+                    .selectable_label(self.adding_preset, "Add preset")
+                    .clicked();
+                if self
+                    .config
+                    .presets
+                    .iter()
+                    .any(|preset| preset.name == current)
+                {
+                    delete = ui.button("Delete current preset").clicked();
+                }
             });
         if let Some(index) = selected {
-            let previous_host = self.config.settings.host.clone();
-            self.config.settings = self.config.presets[index].settings.clone();
-            self.app_id = self
-                .config
+            self.config.selected_video_preset = Some(self.config.presets[index].name.clone());
+            self.config.presets[index]
                 .settings
-                .app_id
-                .map(|id| id.to_string())
-                .unwrap_or_default();
-            if previous_host != self.config.settings.host && !self.config.settings.is_local() {
-                self.send(Command::CheckPairing(self.config.settings.host.clone()));
-            }
+                .apply_to(&mut self.config.settings);
+            self.adding_preset = false;
+            self.sync();
+        }
+        if add {
+            self.adding_preset = true;
+            self.preset_name.clear();
+        }
+        if delete {
+            self.config.presets.retain(|preset| preset.name != current);
+            self.config.selected_video_preset = None;
             self.sync();
         }
     }
@@ -950,31 +1103,7 @@ impl Gameroom {
         if local {
             self.local_source_picker(ui);
         } else {
-            label(ui, "Host address");
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.config.settings.host).desired_width(280.0),
-                )
-                .lost_focus()
-                && !self.config.settings.host.trim().is_empty()
-            {
-                self.config.sunshine_host = self.config.settings.host.clone();
-                self.send(Command::CheckPairing(self.config.settings.host.clone()));
-            }
-            let paired = self.paired_host.as_deref() == Some(self.config.settings.host.as_str());
-            if paired {
-                ui.label(RichText::new("Paired").color(ui.visuals().hyperlink_color));
-                self.remote_application_picker(ui);
-            } else {
-                self.pairing_controls(ui, "Pair with Sunshine");
-            }
-            egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
-                if paired {
-                    self.pairing_controls(ui, "Pair again");
-                }
-                field(ui, "Application ID", &mut self.app_id, "Desktop");
-                self.config.settings.app_id = self.app_id.parse().ok();
-            });
+            self.sunshine_host_picker(ui);
         }
 
         ui.separator();
@@ -988,17 +1117,22 @@ impl Gameroom {
                 }
             }
         });
+        self.video_presets(ui);
         self.quality(ui);
         if self.live && self.active_settings.as_ref() != Some(&self.config.settings) {
             ui.horizontal_wrapped(|ui| {
-                if ui.add(self.appearance.primary("Apply changes")).clicked() {
+                if ui
+                    .add_enabled(
+                        self.config.settings.is_local() || !self.adding_sunshine_host,
+                        self.appearance.primary("Apply changes"),
+                    )
+                    .clicked()
+                {
                     self.action("settings");
                 }
                 ui.label(RichText::new("Capture restarts. The viewing link stays active.").weak());
             });
         }
-        ui.separator();
-        egui::CollapsingHeader::new("Manage presets").show(ui, |ui| self.manage_presets(ui));
     }
 
     fn select_local_source(&mut self, local: bool) {
@@ -1007,13 +1141,115 @@ impl Gameroom {
         }
         self.discard_window();
         if local {
-            self.config.sunshine_host = self.config.settings.host.clone();
+            if !self.adding_sunshine_host && !self.config.settings.host.is_empty() {
+                self.config.sunshine_host = self.config.settings.host.clone();
+            }
             self.config.settings.host = LOCAL_CAPTURE_HOST.into();
         } else {
             self.config.settings.host = self.config.sunshine_host.clone();
-            self.send(Command::CheckPairing(self.config.settings.host.clone()));
+            self.adding_sunshine_host = !self
+                .config
+                .sunshine_hosts
+                .contains(&self.config.sunshine_host);
+            if !self.adding_sunshine_host {
+                self.send(Command::CheckPairing(self.config.settings.host.clone()));
+            }
         }
         self.sync();
+    }
+
+    fn select_sunshine_host(&mut self, host: String) {
+        if host != self.config.settings.host {
+            self.config.settings.app_id = None;
+            self.app_id.clear();
+        }
+        self.config.settings.host = host.clone();
+        self.config.sunshine_host = host.clone();
+        self.adding_sunshine_host = false;
+        self.paired_host = None;
+        self.applications = None;
+        self.applications_loading = None;
+        self.application_picker = None;
+        self.notice.clear();
+        self.reset_sunshine_pin();
+        self.send(Command::CheckPairing(host));
+        self.sync();
+    }
+
+    fn sunshine_host_picker(&mut self, ui: &mut egui::Ui) {
+        let mut selected = None;
+        let mut add = false;
+        ui.add_enabled_ui(self.sunshine_pairing_pending.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Host");
+                egui::ComboBox::from_id_salt("saved_sunshine_hosts")
+                    .width((ui.available_width() - 150.0).clamp(200.0, 480.0))
+                    .selected_text(if self.adding_sunshine_host {
+                        "Add host"
+                    } else {
+                        &self.config.settings.host
+                    })
+                    .show_ui(ui, |ui| {
+                        for host in &self.config.sunshine_hosts {
+                            if ui
+                                .selectable_label(
+                                    !self.adding_sunshine_host
+                                        && host == &self.config.settings.host,
+                                    host,
+                                )
+                                .clicked()
+                            {
+                                selected = Some(host.clone());
+                            }
+                        }
+                        if !self.config.sunshine_hosts.is_empty() {
+                            ui.separator();
+                        }
+                        if ui
+                            .selectable_label(self.adding_sunshine_host, "Add host")
+                            .clicked()
+                        {
+                            add = true;
+                        }
+                    });
+            });
+        });
+        if add {
+            self.adding_sunshine_host = true;
+            self.sunshine_address.clear();
+            self.application_picker = None;
+            self.notice.clear();
+            self.reset_sunshine_pin();
+        }
+        if let Some(host) = selected {
+            self.select_sunshine_host(host);
+        }
+        if self.adding_sunshine_host {
+            label(ui, "Host address");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.sunshine_address)
+                    .hint_text("Paste address")
+                    .interactive(self.sunshine_pairing_pending.is_none())
+                    .desired_width(f32::INFINITY),
+            );
+            self.pairing_controls(ui, "Pair with Sunshine");
+            return;
+        }
+        let paired = self.paired_host.as_deref() == Some(self.config.settings.host.as_str());
+        if paired {
+            ui.label(RichText::new("Paired").color(ui.visuals().hyperlink_color));
+        }
+        self.pairing_controls(
+            ui,
+            if paired {
+                "Pair again"
+            } else {
+                "Pair with Sunshine"
+            },
+        );
+        if paired {
+            self.remote_application_picker(ui);
+        }
     }
 
     fn local_source_picker(&mut self, ui: &mut egui::Ui) {
@@ -1276,25 +1512,67 @@ impl Gameroom {
         self.application_picker = Some(picker);
     }
 
-    fn pairing_controls(&mut self, ui: &mut egui::Ui, title: &str) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Pairing PIN");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.pin)
-                    .desired_width(55.0)
-                    .char_limit(4),
-            );
-            let valid = self.pin.len() == 4 && self.pin.bytes().all(|b| b.is_ascii_digit());
-            if ui.add_enabled(valid, egui::Button::new(title)).clicked() {
-                self.notice = format!(
-                    "Open Sunshine → PIN on {} and enter {}.",
-                    self.config.settings.host, self.pin
-                );
-                self.send(Command::Pair {
-                    config: self.config.clone(),
-                    pin: self.pin.clone(),
-                });
+    fn reset_sunshine_pin(&mut self) {
+        if self.sunshine_pairing_pending.is_some() {
+            return;
+        }
+        loop {
+            match gameroom::sunshine::generate_pairing_pin() {
+                Ok(pin) if pin == self.pin => continue,
+                Ok(pin) => {
+                    self.pin = pin;
+                    break;
+                }
+                Err(error) => {
+                    self.pin.clear();
+                    self.notice = format!("Pairing: Could not generate a PIN: {error}");
+                    break;
+                }
             }
+        }
+    }
+
+    fn pairing_controls(&mut self, ui: &mut egui::Ui, title: &str) {
+        ui.add_enabled_ui(self.sunshine_pairing_pending.is_none(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Pairing PIN");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.pin)
+                        .desired_width(55.0)
+                        .char_limit(4),
+                );
+                let valid = self.pin.len() == 4
+                    && self.pin.bytes().all(|b| b.is_ascii_digit())
+                    && (!self.adding_sunshine_host
+                        || gameroom::sunshine::host_address(&self.sunshine_address).is_ok());
+                if ui.add_enabled(valid, egui::Button::new(title)).clicked() {
+                    if self.adding_sunshine_host {
+                        let host =
+                            gameroom::sunshine::host_address(&self.sunshine_address).unwrap();
+                        if self.config.settings.host != host {
+                            self.config.settings.app_id = None;
+                            self.app_id.clear();
+                        }
+                        self.config.settings.host = host.clone();
+                        self.config.sunshine_host = host;
+                        self.paired_host = None;
+                        self.applications = None;
+                        self.applications_loading = None;
+                        self.application_picker = None;
+                        self.sync();
+                    }
+                    self.notice = format!(
+                        "Open Sunshine → PIN on {} and enter {}.",
+                        self.config.settings.host, self.pin
+                    );
+                    if self.send(Command::Pair {
+                        config: self.config.clone(),
+                        pin: self.pin.clone(),
+                    }) {
+                        self.sunshine_pairing_pending = Some(self.config.settings.host.clone());
+                    }
+                }
+            });
         });
     }
 
@@ -1382,120 +1660,316 @@ impl Gameroom {
         });
     }
 
-    fn manage_presets(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.preset_name)
-                    .hint_text("Preset name")
-                    .desired_width(180.0),
-            );
-            let name = self.preset_name.trim();
-            if ui
-                .add_enabled(!name.is_empty(), egui::Button::new("Save preset"))
-                .clicked()
-            {
-                self.config.presets.retain(|preset| preset.name != name);
-                self.config.presets.push(Preset {
-                    name: name.into(),
-                    settings: self.config.settings.clone(),
-                });
-                self.preset_name.clear();
-                self.sync();
-            }
+    fn save_video_preset(&mut self) {
+        let name = self.preset_name.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let settings = self.config.settings.video_settings();
+        if let Err(error) = settings.validate() {
+            self.notice = error.to_string();
+            return;
+        }
+        self.config.presets.retain(|preset| preset.name != name);
+        self.config.selected_video_preset = Some(name.clone());
+        self.config.presets.push(Preset { name, settings });
+        self.preset_name.clear();
+        self.adding_preset = false;
+        self.sync();
+    }
+
+    fn video_presets(&mut self, ui: &mut egui::Ui) {
+        let was_adding = self.adding_preset;
+        let mut save = false;
+        ui.horizontal(|ui| {
+            ui.label("Preset");
+            self.preset_picker(ui);
+            let valid = self.config.settings.video_settings().validate().is_ok()
+                && (!self.adding_preset || !self.preset_name.trim().is_empty());
+            save = ui.add_enabled(valid, egui::Button::new("Save")).clicked();
         });
-        let mut delete = None;
-        for (index, preset) in self.config.presets.iter().enumerate() {
-            ui.push_id(index, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(&preset.name);
-                    if ui.small_button("Delete").clicked() {
-                        delete = Some(index);
-                    }
-                });
+        if self.adding_preset {
+            label(ui, "Preset name");
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.preset_name)
+                        .id(egui::Id::unique("video_profile_name"))
+                        .hint_text("Enter name")
+                        .desired_width((ui.available_width() - 85.0).max(100.0)),
+                );
+                if !was_adding {
+                    response.request_focus();
+                }
+                save |=
+                    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if ui.button("Cancel").clicked() {
+                    self.adding_preset = false;
+                    self.preset_name.clear();
+                    save = false;
+                }
             });
         }
-        if let Some(index) = delete {
-            self.config.presets.remove(index);
-            self.sync();
+        if save {
+            if self.adding_preset {
+                self.save_video_preset();
+            } else {
+                let settings = &self.config.settings;
+                self.preset_name = format!(
+                    "{} × {} · {} fps · {} Mbps · {}",
+                    settings.width,
+                    settings.height,
+                    settings.fps,
+                    settings.bitrate as f64 / 1000.0,
+                    codec_name(&settings.codec)
+                );
+                self.adding_preset = true;
+                ui.ctx().memory_mut(|memory| {
+                    memory.request_focus(egui::Id::unique("video_profile_name"))
+                });
+            }
         }
+    }
+
+    fn server_picker(&mut self, ui: &mut egui::Ui) {
+        let mut selected = None;
+        let mut add = false;
+        ui.horizontal(|ui| {
+            ui.label("Server");
+            ui.add_enabled_ui(!self.enrolling, |ui| {
+                let title = if self.adding_server {
+                    "Add server"
+                } else {
+                    self.config.server.as_str()
+                };
+                egui::ComboBox::from_id_salt("saved_servers")
+                    .width((ui.available_width() - 150.0).clamp(200.0, 480.0))
+                    .selected_text(title)
+                    .show_ui(ui, |ui| {
+                        for server in &self.config.servers {
+                            if ui
+                                .selectable_label(
+                                    !self.adding_server && server.origin == self.config.server,
+                                    &server.origin,
+                                )
+                                .clicked()
+                            {
+                                selected = Some(server.origin.clone());
+                            }
+                        }
+                        if !self.config.servers.is_empty() {
+                            ui.separator();
+                        }
+                        if ui
+                            .selectable_label(self.adding_server, "Add server")
+                            .clicked()
+                        {
+                            add = true;
+                        }
+                    });
+            });
+            if !self.adding_server {
+                match self.connection_state {
+                    ConnectionState::Connecting | ConnectionState::Reconnecting => {
+                        ui.spinner();
+                    }
+                    ConnectionState::Connected => {
+                        if ui.button("Disconnect").clicked() {
+                            self.send(Command::Disconnect);
+                        }
+                    }
+                    ConnectionState::Disconnected => {
+                        if ui.button("Connect").clicked() {
+                            self.connect();
+                        }
+                    }
+                }
+            }
+        });
+        if add {
+            self.send(Command::Disconnect);
+            self.config.remember_server();
+            self.adding_server = true;
+            self.pairing_server_url.clear();
+            self.pairing_certificate.clear();
+            self.enrollment_token.clear();
+            self.notice.clear();
+        }
+        if let Some(origin) = selected
+            && (self.adding_server || origin != self.config.server || !self.connected)
+        {
+            self.send(Command::Disconnect);
+            if let Err(error) = self.config.select_server(&origin) {
+                self.notice = error.to_string();
+            } else {
+                self.adding_server = false;
+                self.enrollment_token.clear();
+                self.notice.clear();
+                self.managed_name = None;
+                self.announcement_guilds.clear();
+                self.announcement_destination = None;
+                self.connect();
+            }
+        }
+        if self.adding_server {
+            self.relay(ui);
+        }
+        if let Some(name) = &self.managed_name {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                label(ui, "From Discord");
+            });
+        }
+        ui.separator();
     }
 
     fn relay(&mut self, ui: &mut egui::Ui) {
         let disconnected = self.connection_state == ConnectionState::Disconnected;
-        let enrolled = self.config.enrolled_for_selected_server();
-        let (status, color) = match self.connection_state {
-            ConnectionState::Connected => ("Connected", ui.visuals().hyperlink_color),
-            ConnectionState::Connecting => ("Connecting", ui.visuals().weak_text_color()),
-            ConnectionState::Reconnecting => ("Reconnecting", ui.visuals().warn_fg_color),
-            ConnectionState::Disconnected if self.enrolling => {
-                ("Enrolling", ui.visuals().weak_text_color())
-            }
-            ConnectionState::Disconnected if enrolled => {
-                ("Disconnected", ui.visuals().weak_text_color())
-            }
-            ConnectionState::Disconnected => ("Not enrolled", ui.visuals().warn_fg_color),
-        };
-        section_heading(ui, "Relay", status, color);
         let editable = disconnected && !self.enrolling;
-        ui.columns_const(|[name, token]| {
-            label(name, "Name");
-            name.add_enabled(
-                self.managed_name.is_none(),
-                egui::TextEdit::singleline(&mut self.config.device_name)
-                    .desired_width(f32::INFINITY)
-                    .interactive(editable),
-            )
-            .on_disabled_hover_text("This name is managed by Discord.");
-            if self.managed_name.is_some() {
-                label(name, "From Discord");
-            }
-            label(token, "Token");
-            token.add(
-                egui::TextEdit::singleline(&mut self.enrollment_token)
-                    .password(true)
-                    .hint_text("Paste token")
-                    .desired_width(f32::INFINITY)
-                    .interactive(editable),
-            );
+        ui.add_enabled_ui(editable, |ui| {
+            ui.columns_const(|[server, token]| {
+                label(server, "Server URL");
+                server.add(
+                    egui::TextEdit::singleline(&mut self.pairing_server_url)
+                        .hint_text("Paste URL")
+                        .desired_width(f32::INFINITY),
+                );
+                label(token, "Token");
+                token.add(
+                    egui::TextEdit::singleline(&mut self.enrollment_token)
+                        .password(true)
+                        .hint_text("Paste token")
+                        .desired_width(f32::INFINITY),
+                );
+            });
+            label(ui, "Pairing lifetime");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.config.pairing_lifetime.value)
+                        .range(1..=u32::MAX)
+                        .speed(1),
+                );
+                use gameroom::pairing::LifetimeUnit::*;
+                let unit = &mut self.config.pairing_lifetime.unit;
+                egui::ComboBox::from_id_salt("pairing_lifetime_unit")
+                    .width(110.0)
+                    .selected_text(format!("{unit:?}"))
+                    .show_ui(ui, |ui| {
+                        for value in [Minutes, Hours, Days, Weeks, Months, Years] {
+                            ui.selectable_value(unit, value, format!("{value:?}"));
+                        }
+                    });
+            });
+            self.config.pairing_lifetime.clamp();
         });
-        label(ui, "Server URL");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.config.server)
-                .desired_width(f32::INFINITY)
-                .interactive(editable),
-        );
         ui.horizontal_wrapped(|ui| {
-            if !disconnected {
-                if ui.button("Disconnect").clicked() {
-                    self.send(Command::Disconnect);
-                    self.connected = false;
-                    self.live = false;
-                    self.busy = false;
-                    self.active_settings = None;
-                    self.watch_url.clear();
-                }
-                return;
-            }
             let enrollment_token = self.enrollment_token.trim();
             let has_token = !enrollment_token.is_empty();
             if ui
                 .add_enabled(
-                    editable && (enrolled || has_token),
-                    self.appearance.primary("Connect"),
+                    editable && has_token && !self.pairing_server_url.trim().is_empty(),
+                    self.appearance.primary("Pair"),
                 )
                 .clicked()
             {
                 self.notice.clear();
-                if has_token {
-                    self.enrolling = self.send(Command::Enroll {
-                        config: self.config.clone(),
-                        enrollment_token: enrollment_token.into(),
+                let mut config = self.config.clone();
+                config.remember_server();
+                config.server = self.pairing_server_url.trim().into();
+                config.certificate = self.pairing_certificate.clone();
+                config.identity = None;
+                config.device_token.clear();
+                config.device_id.clear();
+                config.enrollment_origin = None;
+                self.enrolling = self.send(Command::Enroll {
+                    config,
+                    enrollment_token: enrollment_token.into(),
+                });
+            }
+            if self.enrolling {
+                ui.spinner();
+            }
+            ui.label(RichText::new("Get a pairing token with /gameroom in Discord.").weak());
+        });
+    }
+
+    fn announcement_settings(&mut self, ui: &mut egui::Ui) {
+        if !self.connected {
+            ui.label(
+                RichText::new("Connect to a paired server to choose an announcement channel.")
+                    .weak(),
+            );
+            return;
+        }
+        let previous_guild = self.announcement_guild.clone();
+        let mut selected = self.announcement_destination.clone();
+        ui.add_enabled_ui(!self.announcement_loading, |ui| {
+            ui.columns_const(|[server, channel]| {
+                label(server, "Discord server");
+                let name = self
+                    .announcement_guilds
+                    .iter()
+                    .find(|g| g.id == self.announcement_guild)
+                    .map_or("Choose server", |g| g.name.as_str());
+                egui::ComboBox::from_id_salt("announcement_guild")
+                    .width(server.available_width())
+                    .selected_text(name)
+                    .show_ui(server, |ui| {
+                        for guild in &self.announcement_guilds {
+                            ui.selectable_value(
+                                &mut self.announcement_guild,
+                                guild.id.clone(),
+                                &guild.name,
+                            );
+                        }
                     });
-                } else {
-                    self.connect();
-                }
+                label(channel, "Announcement Channel");
+                let name = selected
+                    .as_ref()
+                    .and_then(|d| self.announcement_guilds.iter().find(|g| g.id == d.guild_id))
+                    .and_then(|g| {
+                        g.channels
+                            .iter()
+                            .find(|c| selected.as_ref().is_some_and(|d| d.channel_id == c.id))
+                    })
+                    .map_or("None".into(), |c| format!("#{}", c.name));
+                egui::ComboBox::from_id_salt("announcement_channel")
+                    .width(channel.available_width())
+                    .selected_text(name)
+                    .show_ui(channel, |ui| {
+                        ui.selectable_value(&mut selected, None, "None");
+                        if let Some(guild) = self
+                            .announcement_guilds
+                            .iter()
+                            .find(|g| g.id == self.announcement_guild)
+                        {
+                            for item in &guild.channels {
+                                ui.selectable_value(
+                                    &mut selected,
+                                    Some(gameroom::model::AnnouncementDestination {
+                                        guild_id: guild.id.clone(),
+                                        channel_id: item.id.clone(),
+                                    }),
+                                    format!("#{}", item.name),
+                                );
+                            }
+                        }
+                    });
+            });
+            if ui.small_button("Refresh channels").clicked() {
+                self.announcement_loading = true;
+                self.send(Command::ListAnnouncementChannels);
             }
         });
+        if self.announcement_guild != previous_guild {
+            selected = None;
+        }
+        if selected != self.announcement_destination {
+            self.announcement_loading = true;
+            self.send(Command::SetAnnouncementChannel(selected));
+        }
+        if self.announcement_loading {
+            ui.spinner();
+        }
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
@@ -1518,39 +1992,14 @@ impl Gameroom {
         }
         ui.separator();
         ui.heading("Discord");
-        if ui
-            .add_enabled(self.connected, egui::Button::new("Link Discord account"))
-            .clicked()
-        {
-            self.action("link");
-        }
-        if !self.link_code.is_empty() {
-            let command = format!("/linkrelay {}", self.link_code);
-            ui.horizontal_wrapped(|ui| {
-                ui.monospace(&command);
-                if ui.button("Copy").clicked() {
-                    ui.ctx().copy_text(command);
-                }
-            });
-            ui.label(RichText::new("Run in Discord within five minutes.").weak());
-        }
-        let permission_changed = ui
-            .checkbox(
-                &mut self.config.allow_discord,
-                "Allow my linked Discord account to start streams",
-            )
-            .changed();
-        let saved_settings_changed = ui
-            .checkbox(
-                &mut self.config.save_settings,
-                "Use current settings for /stream",
-            )
-            .changed();
-        if permission_changed || saved_settings_changed {
-            self.sync();
-        }
+        self.announcement_settings(ui);
         ui.separator();
         ui.heading("Relay");
+        if let Some(identity) = &self.config.identity {
+            if let Ok(expiration) = openssl::asn1::Asn1Time::from_unix(identity.expires_at) {
+                ui.label(format!("Pairing expires {}", expiration.as_ref()));
+            }
+        }
         egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
             ui.add_enabled_ui(
                 self.connection_state == ConnectionState::Disconnected && !self.enrolling,
@@ -1558,7 +2007,11 @@ impl Gameroom {
                     field(
                         ui,
                         "Trusted CA certificate (.pem)",
-                        &mut self.config.certificate,
+                        if self.adding_server {
+                            &mut self.pairing_certificate
+                        } else {
+                            &mut self.config.certificate
+                        },
                         "Certificate path",
                     );
                 },
@@ -1598,6 +2051,7 @@ impl Gameroom {
         }
         let frame = egui::Frame::central_panel(ui.style()).inner_margin(WINDOW_MARGIN);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            self.server_picker(ui);
             self.header(ui);
             let mut expanded = self.show_attendees;
             egui::Panel::right("attendee_drawer")
@@ -1866,13 +2320,18 @@ mod tests {
         };
         let mut client = Gameroom::with_channels(config, commands, receive_events);
         assert!(client.config.enrolled_for_selected_server());
+        click(&ctx, &mut client, "https://localhost:18443");
+        click(&ctx, &mut client, "Add server");
+        assert!(matches!(
+            receive_commands.try_recv().unwrap(),
+            Command::Disconnect
+        ));
+        client.pairing_server_url = "https://localhost:18443".into();
         let output = stream_frame(&ctx, &mut client, vec![]);
         let server = text_position(&output, "Server URL");
-        let name = text_position(&output, "Name");
         let token = text_position(&output, "Token");
-        assert_eq!(name.y, token.y);
-        assert!(name.x < token.x);
-        assert!(server.y > name.y);
+        assert_eq!(server.y, token.y);
+        assert!(server.x < token.x);
 
         click(&ctx, &mut client, "Paste token");
         stream_frame(
@@ -1880,7 +2339,7 @@ mod tests {
             &mut client,
             vec![egui::Event::Paste(" new-token ".into())],
         );
-        click(&ctx, &mut client, "Connect");
+        click(&ctx, &mut client, "Pair");
         let Command::Enroll {
             mut config,
             enrollment_token,
@@ -1894,6 +2353,7 @@ mod tests {
         assert!(receive_commands.try_recv().is_err());
         config.device_id = "new-device".into();
         config.device_token = "new-credential".into();
+        config.enrollment_origin = Some(config.server.clone());
         events.send(Event::Config(config)).unwrap();
         client.poll();
         assert!(client.enrollment_token.is_empty());
@@ -1926,7 +2386,8 @@ mod tests {
         let mut client = Gameroom::with_channels(config, commands, receive_events);
         assert!(!client.config.enrolled_for_selected_server());
         client.enrollment_token = "first-token".into();
-        click(&ctx, &mut client, "Connect");
+        client.pairing_server_url = "https://watch.test".into();
+        click(&ctx, &mut client, "Pair");
         let Command::Enroll {
             enrollment_token, ..
         } = receive_commands.try_recv().unwrap()
@@ -1943,7 +2404,7 @@ mod tests {
         assert!(receive_commands.try_recv().is_err());
 
         client.enrollment_token = "fresh-token".into();
-        click(&ctx, &mut client, "Connect");
+        click(&ctx, &mut client, "Pair");
         let Command::Enroll {
             mut config,
             enrollment_token,
@@ -2014,7 +2475,7 @@ mod tests {
     fn editing_capture_does_not_replace_active_settings_or_clear_the_link() {
         let (mut client, events) = client();
         let active = client.config.settings.clone();
-        events.send(Event::Config(client.config.clone())).unwrap();
+        events.send(Event::ActiveSettings(active.clone())).unwrap();
         events
             .send(Event::State(serde_json::json!({
                 "status": "live",
@@ -2023,6 +2484,7 @@ mod tests {
             .unwrap();
         client.poll();
         client.config.settings.fps = 60;
+        events.send(Event::ActiveSettings(active.clone())).unwrap();
         events
             .send(Event::State(serde_json::json!({"status": "connected"})))
             .unwrap();
@@ -2034,10 +2496,49 @@ mod tests {
     }
 
     #[test]
+    fn announcement_picker_uses_server_ids_and_saves_explicit_none() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let mut client = Gameroom::with_channels(Config::default(), commands, receiver);
+        client.tab = Tab::Settings;
+        client.adding_server = false;
+        events
+            .send(Event::Connection(ConnectionState::Connected))
+            .unwrap();
+        events.send(Event::State(serde_json::json!({"type":"result","ok":true,"action":"list_announcement_channels","guilds":[{"id":"guild-id","name":"Our server","channels":[{"id":"channel-id","name":"games"}]}],"destination":{"guild_id":"guild-id","channel_id":"channel-id"}}))).unwrap();
+        client.poll();
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Command::ListAnnouncementChannels
+        ));
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        text_position(&output, "Our server");
+        text_position(&output, "#games");
+        click(&ctx, &mut client, "#games");
+        click(&ctx, &mut client, "None");
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Command::SetAnnouncementChannel(None)
+        ));
+        events.send(Event::State(serde_json::json!({"type":"result","ok":true,"action":"set_announcement_channel","destination":null}))).unwrap();
+        client.poll();
+        assert!(client.announcement_destination.is_none());
+        events
+            .send(Event::Connection(ConnectionState::Disconnected))
+            .unwrap();
+        client.poll();
+        assert!(client.announcement_guilds.is_empty());
+    }
+
+    #[test]
     fn tab_and_form_changes_leave_the_native_window_size_alone() {
         let ctx = egui::Context::default();
         style(&ctx);
         let (mut client, _) = client();
+        client.config.sunshine_host = "gaming-pc".into();
+        client.config.remember_sunshine_host("gaming-pc");
         let assert_stable = |output: &egui::FullOutput| {
             assert!(
                 output.viewport_output[&egui::ViewportId::ROOT]
@@ -2047,13 +2548,7 @@ mod tests {
             );
         };
         assert_stable(&stream_frame(&ctx, &mut client, vec![]));
-        for control in [
-            "Set password",
-            "Cancel",
-            "Capture",
-            "Remote Sunshine",
-            "Advanced",
-        ] {
+        for control in ["Set password", "Cancel", "Capture", "Remote Sunshine"] {
             assert_stable(&click(&ctx, &mut client, control));
             for _ in 0..15 {
                 assert_stable(&stream_frame(&ctx, &mut client, vec![]));
@@ -2079,6 +2574,133 @@ mod tests {
         client.select_local_source(false);
         assert_eq!(client.config.settings.host, "gaming-pc");
         assert_eq!(client.paired_host.as_deref(), Some("gaming-pc"));
+    }
+
+    #[test]
+    fn pairing_pin_changes_between_attempts_and_stays_fixed_while_pending() {
+        let (mut client, events) = client();
+        assert_eq!(client.pin.len(), 4);
+        assert!(client.pin.bytes().all(|b| b.is_ascii_digit()));
+        let original = client.pin.clone();
+        client.reset_sunshine_pin();
+        assert_ne!(client.pin, original);
+        let pending = client.pin.clone();
+        client.sunshine_pairing_pending = Some("gaming-pc".into());
+        client.reset_sunshine_pin();
+        assert_eq!(client.pin, pending);
+        events.send(Event::Status("Pairing failed".into())).unwrap();
+        client.poll();
+        assert!(client.sunshine_pairing_pending.is_none());
+        assert_ne!(client.pin, pending);
+    }
+
+    #[test]
+    fn video_menu_saves_profiles_and_applies_them_without_switching_sources() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (_events, receiver) = std::sync::mpsc::channel();
+        let mut client = Gameroom::with_channels(Config::default(), commands, receiver);
+        client.tab = Tab::Capture;
+        client.adding_server = false;
+        client.config.settings.codec = "hevc".into();
+        client.config.settings.fps = 120;
+        click(&ctx, &mut client, "Save");
+        assert!(client.adding_preset);
+        client.preset_name = "Fast HEVC".into();
+        click(&ctx, &mut client, "Save");
+        assert!(!client.adding_preset);
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::Sync(config) if config.presets.len() == 1)
+        );
+        click(&ctx, &mut client, "Fast HEVC");
+        click(&ctx, &mut client, "Add preset");
+        client.preset_name = "Another HEVC profile".into();
+        click(&ctx, &mut client, "Save");
+        assert_eq!(
+            client.preset_for(&client.config.settings),
+            "Another HEVC profile"
+        );
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::Sync(config) if config.presets.len() == 2)
+        );
+        client.config.settings.host = "other-pc".into();
+        client.config.settings.app_id = Some(33);
+        client.app_id = "33".into();
+        client.config.settings.codec = "h264".into();
+        client.config.settings.fps = 60;
+        click(&ctx, &mut client, "Custom settings");
+        click(&ctx, &mut client, "Fast HEVC");
+        assert_eq!(client.config.settings.codec, "hevc");
+        assert_eq!(client.config.settings.fps, 120);
+        assert_eq!(client.config.settings.host, "other-pc");
+        assert_eq!(client.config.settings.app_id, Some(33));
+        assert_eq!(client.app_id, "33");
+        assert_eq!(client.preset_for(&client.config.settings), "Fast HEVC");
+        assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn sunshine_host_list_switches_identity_and_adds_only_successful_pairings() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let mut config = Config::default();
+        config.sunshine_hosts = vec!["first-pc".into(), "second-pc".into()];
+        config.settings.host = "first-pc".into();
+        config.settings.app_id = Some(22);
+        let mut client = Gameroom::with_channels(config, commands, receiver);
+        client.tab = Tab::Capture;
+        client.adding_server = false;
+        client.paired_host = Some("first-pc".into());
+        client.applications = Some((
+            "first-pc".into(),
+            vec![gameroom::sunshine::Application {
+                id: 22,
+                title: "Old game".into(),
+            }],
+        ));
+        click(&ctx, &mut client, "first-pc");
+        click(&ctx, &mut client, "second-pc");
+        assert_eq!(client.config.settings.host, "second-pc");
+        assert_eq!(client.config.settings.app_id, None);
+        assert!(client.paired_host.is_none());
+        assert!(client.applications.is_none());
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::CheckPairing(host) if host == "second-pc")
+        );
+        assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
+        events
+            .send(Event::Applications {
+                host: "first-pc".into(),
+                result: Ok(vec![]),
+            })
+            .unwrap();
+        client.poll();
+        assert!(client.applications.is_none());
+        click(&ctx, &mut client, "second-pc");
+        click(&ctx, &mut client, "Add host");
+        assert!(client.sunshine_address.is_empty());
+        client.sunshine_address = " third-pc ".into();
+        click(&ctx, &mut client, "Pair with Sunshine");
+        assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::Pair { config, .. } if config.settings.host == "third-pc")
+        );
+        assert!(!client.config.sunshine_hosts.iter().any(|h| h == "third-pc"));
+        events.send(Event::Paired("third-pc".into())).unwrap();
+        client.poll();
+        assert!(!client.adding_sunshine_host);
+        assert_eq!(
+            client.config.sunshine_hosts,
+            ["first-pc", "second-pc", "third-pc"]
+        );
+        client.select_local_source(true);
+        client.select_local_source(false);
+        assert_eq!(client.config.settings.host, "third-pc");
+        assert!(!client.adding_sunshine_host);
     }
 
     #[test]
@@ -2117,6 +2739,7 @@ mod tests {
         client.tab = Tab::Capture;
         client.config.settings.host = "remote-pc".into();
         client.paired_host = Some("remote-pc".into());
+        client.adding_sunshine_host = false;
         events
             .send(Event::Applications {
                 host: "remote-pc".into(),

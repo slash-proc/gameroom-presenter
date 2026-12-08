@@ -2,6 +2,8 @@
 # Disposable desktop capture test. Never captures the host's real desktop.
 set -euo pipefail
 cd /workspace
+bash scripts/build-openssl-linux.sh
+export OPENSSL_DIR="$PWD/build/openssl-linux" OPENSSL_LIB_DIR="$PWD/build/openssl-linux/lib64" OPENSSL_INCLUDE_DIR="$PWD/build/openssl-linux/include" OPENSSL_STATIC=1
 mkdir -p build/local-capture-smoke build/tmp
 test_root="$PWD/build/local-capture-smoke"
 export XDG_RUNTIME_DIR="$test_root/runtime"

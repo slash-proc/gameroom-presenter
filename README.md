@@ -5,6 +5,9 @@ audio to [Gameroom server](https://github.com/slash-proc/gameroom-server).
 It can also receive and relay a remote Sunshine stream.
 The application is named Gameroom.
 
+Presenter 0.3.x requires Gameroom server 0.3.x. Upgrade both together and pair
+again: older token-based presenter credentials are replaced by certificates.
+
 ## Run
 
 Release packages: [GitHub Releases](https://github.com/slash-proc/gameroom-presenter/releases).
@@ -26,11 +29,14 @@ Linux requires glibc 2.36 or newer, X11/XWayland, OpenGL, and
 
 ## Connect and stream
 
-1. In **Stream → Relay**, enter your **Server URL**, **Token**, and **Name**,
-   then click **Connect**. Get a one-use token from `/stream` in Discord or
-   from the server owner. To enroll again, disconnect and connect with a fresh
-   token. For a self-signed server, set the path to its trusted CA certificate
-   in **Settings → Relay → Advanced** before connecting.
+1. Choose **Add server** in the **Server** list at the top. Enter the server
+   URL and one-use token from `/gameroom` in Discord or your server owner,
+   then select **Pair**.
+   Pairing lifetime defaults to five years; use the number and time unit to
+   choose a shorter lifetime. Saved server pairings appear in the list and
+   reconnect automatically when selected or when Gameroom opens.
+   For a self-signed server, set its trusted CA certificate path in
+   **Settings → Relay → Advanced** before pairing.
 2. In **Capture**, **This computer** and **Desktop** are selected by default.
    Click **This computer** to choose a display or an already-running window.
    Wayland and supported Windows versions open their system picker directly.
@@ -38,9 +44,11 @@ Linux requires glibc 2.36 or newer, X11/XWayland, OpenGL, and
    selected source ready for **Start stream**. Desktop sharing
    may ask you to select a display when capture starts. Sunshine installation
    and pairing are unnecessary.
-   To capture another machine, select **Remote Sunshine**, enter its address,
-   and click **Pair with Sunshine**. Enter the PIN in Sunshine's web interface.
-   Pairing is saved locally. Click the **Application** dropdown to choose
+   To capture another machine, select **Remote Sunshine**, choose **Add host**
+   in the **Host** list, enter its address, and click **Pair with Sunshine**.
+   Enter the displayed random PIN in Sunshine's web interface. Pairing controls
+   are shown directly beneath the host selector. Saved pairings appear in the
+   **Host** list for reuse. Click the **Application** dropdown to choose
    one of the host's configured Sunshine applications. These are launch
    entries supplied by Sunshine, which captures its configured display.
 3. In **Capture**, choose resolution, frame rate, bitrate, and codec. New profiles
@@ -58,8 +66,10 @@ Linux requires glibc 2.36 or newer, X11/XWayland, OpenGL, and
    **Stop stream** revokes the link.
 
 In **Capture**, **Apply changes** appears after you edit the live capture
-settings. It restarts capture and keeps the viewing link. Use **Manage presets**
-to save the source and quality settings, then choose a preset on **Stream**.
+settings. It restarts capture and keeps the viewing link. In **Capture → Video**,
+use the **Preset** menu to select a saved video profile or **Add preset**.
+**Save** lets you name and store the current resolution, frame rate, bitrate,
+and codec. Applying a preset leaves your capture host and application unchanged.
 Saving or generating a new stream password takes effect immediately.
 Existing viewers reconnect and enter the new password.
 
@@ -91,27 +101,29 @@ viewer information, the count is shown as **—**, rather than zero.
 
 ## Discord
 
-When **Connect** verifies a Discord enrollment token, **Name** fills in with
-your Discord username and becomes read-only, labeled **From Discord**. The
-server manages this name. Direct/admin enrollments keep their local Name field.
+Pairing through Discord uses your Discord username, labeled **From Discord**.
 
 The server must have `DISCORD_ENABLED=true`.
 
-If the server enables enrollment for your Discord server, run `/stream`
+If the server enables enrollment for your Discord server, run `/gameroom`
 there. The private response includes the server URL and a one-use enrollment
-token. Enter them in **Stream → Relay** and select **Connect** to link your
-Discord account. Select **Start stream** in Gameroom. Once video is live, the
-bot clears the private setup instructions and posts a **Watch stream** link in
-the originating channel. The invitation expires after ten minutes.
+token. Enter them under **Add server** and select **Pair**. The invitation
+expires after ten minutes. Pairing uses a server-issued certificate and a
+private key retained on your computer. Pairings expire after at most five years.
+An existing token-based pairing needs to be paired again to use certificates.
 
-For a manually enrolled presenter, open **Settings**, click **Link Discord account** while connected, and run the displayed
-`/linkrelay` command in Discord. The code expires after five minutes. Enable
-**Allow my linked Discord account to start streams** to allow `/stream`.
-Enable **Use current settings for /stream** to save the settings for Discord.
-Saved settings or a preset allow immediate startup. Otherwise Discord presents
-the settings form. Only the linked account can control the device.
+After pairing, choose the **Discord server** and **Announcement Channel** in
+**Settings**. The channel used for pairing is preselected when eligible. Choose
+**None** to disable automatic announcements. Your selection is saved for that
+server. Start and stop streams in Gameroom; Discord does not control capture.
+When video becomes live, the bot posts a **Watch stream** button in the selected
+channel. Channel access is checked again before posting.
+
+You do not need to run `/gameroom` again during normal use. To replace a computer
+or an expired pairing, use **Pair again** in its private response. This immediately
+invalidates the previous pairing and disconnects that computer.
 Links posted by Discord bypass the stream password. Anyone holding one can
-watch until the stream ends. Discord linking does not enroll a new relay.
+watch until the stream ends.
 
 ## Saved data
 
@@ -123,7 +135,7 @@ Configuration, device credentials, the stream password, presets, and Sunshine pa
 `GAMEROOM_DATA` overrides the location. Existing Screenroom data migrates
 automatically. The one-use enrollment token is not saved by the
 application. The viewing password is saved with the private client configuration,
-so saved settings and Discord starts use the same password after restarting.
+so saved settings use the same password after restarting.
 
 Connection and capture logs are under **Diagnostics**.
 The bundled local helper and its libraries are unpacked into a versioned

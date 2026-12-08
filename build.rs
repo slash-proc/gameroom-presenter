@@ -1,6 +1,42 @@
 use std::{env, path::PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=GAMEROOM_VERSION");
+    println!("cargo:rerun-if-env-changed=GAMEROOM_BUILD_NUMBER");
+    for path in [
+        "src",
+        "native",
+        "scripts",
+        "third_party",
+        "examples",
+        "docs",
+        ".github",
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+        "Dockerfile",
+        "compose.yaml",
+        "README.md",
+        "THIRD_PARTY.md",
+        "dependencies.json",
+        ".git/HEAD",
+        ".git/refs",
+        ".git/packed-refs",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let version = std::process::Command::new("bash")
+        .arg("scripts/build-version.sh")
+        .current_dir(env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .output()
+        .expect("Run the build version resolver");
+    assert!(
+        version.status.success(),
+        "Resolve build version: {}",
+        String::from_utf8_lossy(&version.stderr)
+    );
+    let version = String::from_utf8(version.stdout).expect("Build version is UTF-8");
+    println!("cargo:rustc-env=GAMEROOM_VERSION={}", version.trim());
     println!("cargo:rustc-check-cfg=cfg(bundled_local_capture)");
     println!("cargo:rerun-if-env-changed=GAMEROOM_LOCAL_CAPTURE_DIR");
     if let Some(directory) = env::var_os("GAMEROOM_LOCAL_CAPTURE_DIR") {
