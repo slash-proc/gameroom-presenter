@@ -145,6 +145,12 @@ editor while the server marks it managed. Capture configuration events retain
 the authoritative name. The lock is session state and clears on disconnect;
 ordinary enrollments and older servers keep the existing local Name behavior.
 
+The initial control `connected` response advertises `discord_enabled: true`
+when the server runs its Discord integration. Only then does the presenter
+request announcement channels and show the two selectors beneath Server on
+Stream. Missing or false hides those controls. Disconnecting or switching
+servers clears this capability and the channel list.
+
 The ignored `server_viewer_transcript_replays_in_the_attendee_drawer` and
 `server_identity_transcript_fills_and_locks_the_name` tests replay sanitized
 server integration evidence through the real GUI event handling. Supply the

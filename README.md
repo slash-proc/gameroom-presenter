@@ -117,8 +117,10 @@ expires after ten minutes. Pairing uses a server-issued certificate and a
 private key retained on your computer. Pairings expire after at most five years.
 An existing token-based pairing needs to be paired again to use certificates.
 
-After pairing, choose the **Discord server** and **Announcement Channel** in
-**Settings**. The channel used for pairing is preselected when eligible. Choose
+When the connected server enables Discord, choose the **Discord server** and
+**Announcement Channel** beneath **Server** on **Stream**. These controls are
+hidden for servers without Discord. The channel used for pairing is preselected
+when eligible. Choose
 **None** to disable automatic announcements. Your selection is saved for that
 server. Start and stop streams in Gameroom; Discord does not control capture.
 When video becomes live, the bot posts a **Watch stream** button in the selected
