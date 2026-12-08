@@ -434,6 +434,7 @@ async fn run(
                                 .json(&json!({"enrollment_token":enrollment_token,"csr_pem":csr_pem,"validity":c.pairing_lifetime})).send().await?;
                             let value = response_json(response).await?;
                             let mut c=c;c.device_id=value["device_id"].as_str().context("Missing device ID")?.into();
+                            if c.enrollment_origin.as_deref() != Some(origin.as_str()) {c.announcement_selection=None;}
                             let identity = crate::pairing::CertificateIdentity { private_key_pem, certificate_pem:value["certificate_pem"].as_str().context("Server does not support certificate pairing")?.into(), issuer_certificate_pem:Some(value["issuer_certificate_pem"].as_str().context("Missing pairing issuer certificate")?.into()), expires_at:value["expires_at"].as_i64().context("Missing certificate expiration")? };
                             identity.key()?;
                             ensure!(!identity.expired(), "Server issued an expired certificate");

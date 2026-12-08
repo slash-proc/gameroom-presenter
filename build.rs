@@ -7,6 +7,8 @@ fn main() {
         "src",
         "native",
         "scripts",
+        "images",
+        "packaging",
         "third_party",
         "examples",
         "docs",
@@ -37,6 +39,21 @@ fn main() {
     );
     let version = String::from_utf8(version.stdout).expect("Build version is UTF-8");
     println!("cargo:rustc-env=GAMEROOM_VERSION={}", version.trim());
+    println!("cargo:rerun-if-env-changed=WINDRES");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var_os("CARGO_FEATURE_GUI").is_some()
+    {
+        let resource = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("gameroom-icon.o");
+        let status = std::process::Command::new(
+            env::var_os("WINDRES").unwrap_or_else(|| "x86_64-w64-mingw32-windres".into()),
+        )
+        .args(["-i", "packaging/windows/gameroom.rc", "-O", "coff", "-o"])
+        .arg(&resource)
+        .status()
+        .expect("Compile Windows icon with the MinGW resource compiler");
+        assert!(status.success(), "Compile Windows executable icon");
+        println!("cargo:rustc-link-arg-bin=Gameroom={}", resource.display());
+    }
     println!("cargo:rustc-check-cfg=cfg(bundled_local_capture)");
     println!("cargo:rerun-if-env-changed=GAMEROOM_LOCAL_CAPTURE_DIR");
     if let Some(directory) = env::var_os("GAMEROOM_LOCAL_CAPTURE_DIR") {

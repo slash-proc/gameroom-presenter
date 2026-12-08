@@ -163,6 +163,7 @@ pub struct Config {
     pub allow_discord: bool,
     pub presets: Vec<Preset>,
     pub selected_video_preset: Option<String>,
+    pub announcement_selection: Option<AnnouncementSelection>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -185,6 +186,7 @@ impl Default for Config {
             allow_discord: true,
             presets: vec![],
             selected_video_preset: None,
+            announcement_selection: None,
         }
     }
 }
@@ -368,6 +370,7 @@ impl Config {
             device_token: self.device_token.clone(),
             identity: self.identity.clone(),
             device_name: self.device_name.clone(),
+            announcement_selection: self.announcement_selection.clone(),
         };
         if let Some(existing) = self.servers.iter_mut().find(|p| p.origin == origin) {
             *existing = profile;
@@ -390,6 +393,7 @@ impl Config {
         self.device_token = profile.device_token;
         self.identity = profile.identity;
         self.device_name = profile.device_name;
+        self.announcement_selection = profile.announcement_selection;
         Ok(())
     }
     pub fn remove_server(&mut self, origin: &str) {
@@ -401,6 +405,7 @@ impl Config {
             self.device_token.clear();
             self.identity = None;
             self.enrollment_origin = None;
+            self.announcement_selection = None;
         }
     }
 }
@@ -413,6 +418,24 @@ pub struct ServerPairing {
     pub device_token: String,
     pub identity: Option<crate::pairing::CertificateIdentity>,
     pub device_name: String,
+    #[serde(default)]
+    pub announcement_selection: Option<AnnouncementSelection>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnnouncementSelection {
+    pub guild_id: String,
+    pub channel_id: Option<String>,
+}
+impl AnnouncementSelection {
+    pub fn destination(&self) -> Option<AnnouncementDestination> {
+        self.channel_id
+            .as_ref()
+            .map(|channel_id| AnnouncementDestination {
+                guild_id: self.guild_id.clone(),
+                channel_id: channel_id.clone(),
+            })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -434,6 +457,58 @@ pub struct AnnouncementGuild {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn last_announcement_selection_round_trips_per_backend_without_session_history() {
+        let mut config = super::Config {
+            server: "https://first.test".into(),
+            enrollment_origin: Some("https://first.test".into()),
+            device_token: "first-token".into(),
+            announcement_selection: Some(super::AnnouncementSelection {
+                guild_id: "a".into(),
+                channel_id: Some("123".into()),
+            }),
+            ..Default::default()
+        };
+        config.remember_server();
+        config.server = "https://second.test".into();
+        config.enrollment_origin = Some(config.server.clone());
+        config.device_token = "second-token".into();
+        config.announcement_selection = Some(super::AnnouncementSelection {
+            guild_id: "b".into(),
+            channel_id: None,
+        });
+        config.remember_server();
+        let mut restored: super::Config =
+            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        restored.select_server("https://first.test").unwrap();
+        assert_eq!(
+            restored.announcement_selection,
+            Some(super::AnnouncementSelection {
+                guild_id: "a".into(),
+                channel_id: Some("123".into())
+            })
+        );
+        restored.select_server("https://second.test").unwrap();
+        assert_eq!(
+            restored.announcement_selection,
+            Some(super::AnnouncementSelection {
+                guild_id: "b".into(),
+                channel_id: None
+            })
+        );
+        restored.remove_server("https://second.test");
+        assert!(restored.announcement_selection.is_none());
+
+        // Profiles written before this feature still deserialize.
+        let mut profile = serde_json::to_value(&config.servers[0]).unwrap();
+        profile
+            .as_object_mut()
+            .unwrap()
+            .remove("announcement_selection");
+        let old_profile: super::ServerPairing = serde_json::from_value(profile).unwrap();
+        assert!(old_profile.announcement_selection.is_none());
+    }
+
     #[test]
     fn deleting_active_server_does_not_restore_it_when_remembering_profiles() {
         let mut config = super::Config {

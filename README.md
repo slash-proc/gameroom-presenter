@@ -21,6 +21,10 @@ On Windows, run the downloaded executable. On Linux, grant execute permission
 with `chmod +x Gameroom-vX.Y.Z-Linux-x64`, then run it. From the archives,
 launch `Gameroom.exe` on Windows or `./gameroom` on Linux.
 
+The Linux archive also includes `./install-desktop-entry.sh` to add Gameroom
+to your application menu with its icon. Run it from the folder where you want
+to keep Gameroom; rerun it if you move that folder.
+
 The executable includes its native capture helpers, encoders, and OpenSSL. Python, Rust, and Docker
 are not required to run the application.
 
@@ -122,7 +126,9 @@ When the connected server enables Discord, choose the **Discord server** and
 hidden for servers without Discord. The channel used for pairing is preselected
 when eligible. Choose
 **None** to disable automatic announcements. Your selection is saved for that
-server. Start and stop streams in Gameroom; Discord does not control capture.
+server. Switching Discord servers restores each one's last channel while the
+app stays open. Your last server/channel choice is restored after restarting
+when it is still available. Start and stop streams in Gameroom; Discord does not control capture.
 When video becomes live, the bot posts a **Watch stream** button in the selected
 channel. Channel access is checked again before posting.
 

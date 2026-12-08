@@ -18,6 +18,8 @@ cargo build --locked --manifest-path Cargo.toml --release
 rm -rf build/linux
 mkdir -p build/linux
 cp build/linux-target/release/Gameroom build/linux/gameroom
+cp images/icon.png build/linux/gameroom.png
+install -m755 packaging/linux/install-desktop-entry.sh build/linux/install-desktop-entry.sh
 cp LICENSE build/linux/LICENSE.txt
 cp THIRD_PARTY.md build/linux/THIRD_PARTY.txt
 cp third_party/moonlight-common-c/LICENSE.txt build/linux/MOONLIGHT-LICENSE.txt

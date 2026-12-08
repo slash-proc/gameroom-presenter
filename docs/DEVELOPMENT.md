@@ -118,6 +118,22 @@ This cross-compiles with MinGW and creates `build/Gameroom-Windows-x64.zip`,
 containing the standalone `Gameroom.exe` and license notices.
 OpenSSL source is pinned by version and SHA-256 in `dependencies.json`.
 
+## Application icons
+
+`images/icon.webp` is the original artwork. The committed `icon.png` supplies
+the native window/taskbar icon and Linux application-menu icon; `icon.ico`
+supplies the Windows executable icon at sizes from 16 to 256 pixels. After
+updating the artwork, regenerate both with the existing container tools:
+
+```sh
+docker compose --profile desktop run --rm --no-deps linux-build bash scripts/update-icons.sh
+```
+
+The Windows build embeds the ICO using the MinGW resource compiler. The Linux
+archive includes the PNG and an optional `install-desktop-entry.sh` installer,
+which creates a user-local launcher and icon. Its desktop ID and the native
+window's app ID are both `gameroom` so the shell can group them together.
+
 Compiler caches, downloads, packages, and test output stay under `build/`.
 They are separate from the application's persistent user data.
 
@@ -148,8 +164,16 @@ ordinary enrollments and older servers keep the existing local Name behavior.
 The initial control `connected` response advertises `discord_enabled: true`
 when the server runs its Discord integration. Only then does the presenter
 request announcement channels and show the two selectors beneath Server on
-Stream. Missing or false hides those controls. Disconnecting or switching
-servers clears this capability and the channel list.
+Stream. An explicit false hides those controls. Older servers without this
+field use the connected response's Discord-managed identity (`name_locked`)
+as a fallback. Disconnecting or switching servers clears this capability and
+the channel list.
+
+Each saved backend pairing stores only its last Discord guild/channel choice,
+including a guild with channel None. Per-guild channel history is scoped to the
+backend and kept in GUI memory only. Restore validates current guild/channel
+eligibility, applies the choice through the normal server action when needed,
+and persists confirmed changes. Failed changes retain the previous selection.
 
 The ignored `server_viewer_transcript_replays_in_the_attendee_drawer` and
 `server_identity_transcript_fills_and_locks_the_name` tests replay sanitized

@@ -3,13 +3,13 @@
 use eframe::egui::{self, Color32, RichText, Vec2};
 use gameroom::{
     model::{
-        Config, LOCAL_CAPTURE_HOST, LOCAL_WINDOW_PREFIX, MAX_CAPTURE_DIMENSION, MAX_CAPTURE_FPS,
-        Preset, Settings, generate_stream_password,
+        AnnouncementSelection, Config, LOCAL_CAPTURE_HOST, LOCAL_WINDOW_PREFIX,
+        MAX_CAPTURE_DIMENSION, MAX_CAPTURE_FPS, Preset, Settings, generate_stream_password,
     },
     worker::{self, Command, ConnectionState, Event},
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::mpsc::{Receiver, Sender},
     time::Duration,
 };
@@ -62,6 +62,11 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Gameroom")
+            .with_app_id("gameroom")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../images/icon.png"))
+                    .expect("Decode bundled Gameroom icon"),
+            )
             .with_inner_size([740.0, 640.0])
             .with_min_inner_size([600.0, MIN_HEIGHT]),
         ..Default::default()
@@ -187,6 +192,8 @@ struct Gameroom {
     announcement_destination: Option<gameroom::model::AnnouncementDestination>,
     announcement_guild: String,
     announcement_loading: bool,
+    announcement_channels: HashMap<(String, String), Option<String>>,
+    announcement_pending: Option<AnnouncementSelection>,
     discord_enabled: bool,
     adding_sunshine_host: bool,
     sunshine_address: String,
@@ -263,6 +270,8 @@ impl Gameroom {
             announcement_destination: None,
             announcement_guild: String::new(),
             announcement_loading: false,
+            announcement_channels: HashMap::new(),
+            announcement_pending: None,
             discord_enabled: false,
             adding_sunshine_host,
             sunshine_address: String::new(),
@@ -472,6 +481,7 @@ impl Gameroom {
                     self.config.certificate = config.certificate;
                     self.config.server = config.server;
                     self.config.enrollment_origin = config.enrollment_origin;
+                    self.config.announcement_selection = config.announcement_selection;
                     self.config.remember_server();
                     self.adding_server = false;
                     self.enrollment_token.clear();
@@ -503,6 +513,7 @@ impl Gameroom {
                         self.announcement_destination = None;
                         self.announcement_guild.clear();
                         self.announcement_loading = false;
+                        self.announcement_pending = None;
                         self.room_id = None;
                         self.viewers = None;
                         self.live = false;
@@ -642,7 +653,9 @@ impl Gameroom {
                 Event::ActiveSettings(settings) => self.active_settings = Some(settings),
                 Event::State(state) => {
                     if state["type"] == "connected" && self.connected {
-                        self.discord_enabled = state["discord_enabled"] == true;
+                        self.discord_enabled = state["discord_enabled"]
+                            .as_bool()
+                            .unwrap_or(state["name_locked"] == true);
                         if self.discord_enabled {
                             self.announcement_loading = true;
                             self.send(Command::ListAnnouncementChannels);
@@ -651,45 +664,14 @@ impl Gameroom {
                             self.announcement_destination = None;
                             self.announcement_guild.clear();
                             self.announcement_loading = false;
+                            self.announcement_pending = None;
                         }
                     }
                     if matches!(
                         state["action"].as_str(),
                         Some("list_announcement_channels" | "set_announcement_channel")
                     ) {
-                        if !self.connected || !self.discord_enabled {
-                            continue;
-                        }
-                        self.announcement_loading = false;
-                        if state["ok"] != false {
-                            if let Some(guilds) = state.get("guilds") {
-                                match serde_json::from_value(guilds.clone()) {
-                                    Ok(guilds) => self.announcement_guilds = guilds,
-                                    Err(_) => {
-                                        self.notice =
-                                            "Server: Invalid announcement channel list".into();
-                                        continue;
-                                    }
-                                }
-                            }
-                            self.announcement_destination =
-                                serde_json::from_value(state["destination"].clone())
-                                    .ok()
-                                    .flatten();
-                            if state["action"] == "list_announcement_channels" {
-                                self.announcement_guild = self
-                                    .announcement_destination
-                                    .as_ref()
-                                    .map(|d| d.guild_id.clone())
-                                    .unwrap_or_default();
-                            }
-                        } else {
-                            self.notice = state["message"]
-                                .as_str()
-                                .or_else(|| state["error"].as_str())
-                                .unwrap_or("Could not update Discord announcement settings")
-                                .into();
-                        }
+                        self.announcement_result(&state);
                         continue;
                     }
                     if self.discord_enabled
@@ -1859,6 +1841,7 @@ impl Gameroom {
         self.announcement_destination = None;
         self.announcement_guild.clear();
         self.announcement_loading = false;
+        self.announcement_pending = None;
     }
 
     fn edit_server(&mut self) {
@@ -2101,9 +2084,131 @@ impl Gameroom {
         });
     }
 
+    fn valid_announcement_selection(
+        &self,
+        mut selection: AnnouncementSelection,
+    ) -> Option<AnnouncementSelection> {
+        let guild = self
+            .announcement_guilds
+            .iter()
+            .find(|guild| guild.id == selection.guild_id)?;
+        selection.channel_id = selection
+            .channel_id
+            .filter(|id| guild.channels.iter().any(|channel| channel.id == *id));
+        Some(selection)
+    }
+
+    fn remember_announcement_selection(&mut self, selection: AnnouncementSelection) {
+        self.announcement_channels.insert(
+            (self.config.server.clone(), selection.guild_id.clone()),
+            selection.channel_id.clone(),
+        );
+        if self.config.announcement_selection.as_ref() != Some(&selection) {
+            self.config.announcement_selection = Some(selection);
+            self.sync();
+        }
+    }
+
+    fn request_announcement_selection(&mut self, selection: AnnouncementSelection) {
+        if self.send(Command::SetAnnouncementChannel(selection.destination())) {
+            self.announcement_pending = Some(selection);
+            self.announcement_loading = true;
+        }
+    }
+
+    fn announcement_result(&mut self, state: &serde_json::Value) {
+        if !self.connected || !self.discord_enabled {
+            return;
+        }
+        self.announcement_loading = false;
+        let pending = self.announcement_pending.take();
+        if state["ok"] == false {
+            self.announcement_guild = self
+                .config
+                .announcement_selection
+                .as_ref()
+                .map(|selection| selection.guild_id.clone())
+                .unwrap_or_default();
+            self.notice = state["message"]
+                .as_str()
+                .or_else(|| state["error"].as_str())
+                .unwrap_or("Could not update Discord announcement settings")
+                .into();
+            return;
+        }
+        if let Some(guilds) = state.get("guilds") {
+            match serde_json::from_value(guilds.clone()) {
+                Ok(guilds) => self.announcement_guilds = guilds,
+                Err(_) => {
+                    self.notice = "Server: Invalid announcement channel list".into();
+                    return;
+                }
+            }
+        }
+        self.announcement_destination = serde_json::from_value(state["destination"].clone())
+            .ok()
+            .flatten();
+        let server_selection =
+            self.announcement_destination
+                .as_ref()
+                .map(|destination| AnnouncementSelection {
+                    guild_id: destination.guild_id.clone(),
+                    channel_id: Some(destination.channel_id.clone()),
+                });
+        let selection = if state["action"] == "list_announcement_channels" {
+            self.config
+                .announcement_selection
+                .clone()
+                .and_then(|selection| self.valid_announcement_selection(selection))
+                .or_else(|| {
+                    server_selection
+                        .and_then(|selection| self.valid_announcement_selection(selection))
+                })
+        } else {
+            server_selection
+                .or_else(|| {
+                    pending.map(|selection| AnnouncementSelection {
+                        channel_id: None,
+                        ..selection
+                    })
+                })
+                .or_else(|| {
+                    (!self.announcement_guild.is_empty()).then(|| AnnouncementSelection {
+                        guild_id: self.announcement_guild.clone(),
+                        channel_id: None,
+                    })
+                })
+                .and_then(|selection| self.valid_announcement_selection(selection))
+        };
+        self.announcement_guild = selection
+            .as_ref()
+            .map(|selection| selection.guild_id.clone())
+            .unwrap_or_default();
+        if let Some(selection) = selection {
+            if selection.destination() != self.announcement_destination {
+                self.request_announcement_selection(selection);
+            } else {
+                self.remember_announcement_selection(selection);
+            }
+        } else if self.config.announcement_selection.take().is_some() {
+            self.sync();
+        }
+    }
+
     fn announcement_settings(&mut self, ui: &mut egui::Ui) {
         let previous_guild = self.announcement_guild.clone();
-        let mut selected = self.announcement_destination.clone();
+        let previous_selection =
+            self.announcement_pending
+                .clone()
+                .unwrap_or_else(|| AnnouncementSelection {
+                    guild_id: previous_guild.clone(),
+                    channel_id: self
+                        .announcement_destination
+                        .as_ref()
+                        .filter(|destination| destination.guild_id == previous_guild)
+                        .map(|destination| destination.channel_id.clone()),
+                });
+        let mut selected = previous_selection.destination();
         ui.add_enabled_ui(!self.announcement_loading, |ui| {
             ui.columns_const(|[server, channel]| {
                 label(server, "Discord server");
@@ -2129,6 +2234,18 @@ impl Gameroom {
                             self.send(Command::ListAnnouncementChannels);
                         }
                     });
+                if self.announcement_guild != previous_guild {
+                    selected = self
+                        .valid_announcement_selection(AnnouncementSelection {
+                            guild_id: self.announcement_guild.clone(),
+                            channel_id: self
+                                .announcement_channels
+                                .get(&(self.config.server.clone(), self.announcement_guild.clone()))
+                                .cloned()
+                                .flatten(),
+                        })
+                        .and_then(|selection| selection.destination());
+                }
                 label(channel, "Announcement Channel");
                 let name = selected
                     .as_ref()
@@ -2163,12 +2280,18 @@ impl Gameroom {
                     });
             });
         });
-        if self.announcement_guild != previous_guild {
-            selected = None;
-        }
-        if selected != self.announcement_destination {
-            self.announcement_loading = true;
-            self.send(Command::SetAnnouncementChannel(selected));
+        let selection = AnnouncementSelection {
+            guild_id: self.announcement_guild.clone(),
+            channel_id: selected
+                .as_ref()
+                .map(|destination| destination.channel_id.clone()),
+        };
+        if selection != previous_selection {
+            if selected != self.announcement_destination {
+                self.request_announcement_selection(selection);
+            } else {
+                self.remember_announcement_selection(selection);
+            }
         }
         if self.announcement_loading {
             ui.spinner();
@@ -2860,6 +2983,7 @@ mod tests {
             requests.try_recv().unwrap(),
             Command::ListAnnouncementChannels
         ));
+        assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
         let output = stream_frame(&ctx, &mut client, vec![]);
         text_position(&output, "Our server");
         text_position(&output, "#games");
@@ -2877,6 +3001,196 @@ mod tests {
             .unwrap();
         client.poll();
         assert!(client.announcement_guilds.is_empty());
+    }
+
+    #[test]
+    fn discord_channels_restore_per_guild_in_memory_and_only_the_last_pair_survives_restart() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let mut client = Gameroom::with_channels(Config::default(), commands, receiver);
+        client.connected = true;
+        client.discord_enabled = true;
+        client.adding_server = false;
+        let guilds = serde_json::json!([
+            {"id":"a","name":"Server A","channels":[{"id":"123","name":"123"}]},
+            {"id":"b","name":"Server B","channels":[{"id":"321","name":"321"}]}
+        ]);
+        let reply = |client: &mut Gameroom, destination: serde_json::Value| {
+            events.send(Event::State(serde_json::json!({"type":"result","ok":true,"action":"set_announcement_channel","destination":destination}))).unwrap();
+            client.poll();
+        };
+        events.send(Event::State(serde_json::json!({"type":"result","ok":true,"action":"list_announcement_channels","guilds":guilds,"destination":{"guild_id":"a","channel_id":"123"}}))).unwrap();
+        client.poll();
+        assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
+        click(&ctx, &mut client, "Server A");
+        click(&ctx, &mut client, "Server B");
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Command::SetAnnouncementChannel(None)
+        ));
+        reply(&mut client, serde_json::Value::Null);
+        assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
+        click(&ctx, &mut client, "None");
+        click(&ctx, &mut client, "#321");
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::SetAnnouncementChannel(Some(destination)) if destination.guild_id == "b" && destination.channel_id == "321")
+        );
+        reply(
+            &mut client,
+            serde_json::json!({"guild_id":"b","channel_id":"321"}),
+        );
+        assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
+        click(&ctx, &mut client, "Server B");
+        click(&ctx, &mut client, "Server A");
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::SetAnnouncementChannel(Some(destination)) if destination.guild_id == "a" && destination.channel_id == "123")
+        );
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        text_position(&output, "#123");
+        assert!(
+            requests.try_recv().is_err(),
+            "A pending restore must not send duplicate requests"
+        );
+        reply(
+            &mut client,
+            serde_json::json!({"guild_id":"a","channel_id":"123"}),
+        );
+        assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
+        assert_eq!(client.announcement_channels.len(), 2);
+
+        // A server-side rejection must retain the last confirmed choice.
+        click(&ctx, &mut client, "Server A");
+        click(&ctx, &mut client, "Server B");
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::SetAnnouncementChannel(Some(destination)) if destination.guild_id == "b" && destination.channel_id == "321")
+        );
+        events.send(Event::State(serde_json::json!({"type":"result","ok":false,"action":"set_announcement_channel","error":"Channel unavailable"}))).unwrap();
+        client.poll();
+        assert_eq!(client.announcement_guild, "a");
+        assert_eq!(
+            client
+                .config
+                .announcement_selection
+                .as_ref()
+                .unwrap()
+                .channel_id
+                .as_deref(),
+            Some("123")
+        );
+        assert!(requests.try_recv().is_err());
+
+        // Restart through the actual serialized configuration, with no session history.
+        let config: Config =
+            serde_json::from_slice(&serde_json::to_vec(&client.config).unwrap()).unwrap();
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let mut restarted = Gameroom::with_channels(config, commands, receiver);
+        restarted.connected = true;
+        restarted.discord_enabled = true;
+        restarted.adding_server = false;
+        assert!(restarted.announcement_channels.is_empty());
+        events.send(Event::State(serde_json::json!({"type":"result","ok":true,"action":"list_announcement_channels","guilds":guilds,"destination":null}))).unwrap();
+        restarted.poll();
+        assert_eq!(restarted.announcement_guild, "a");
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::SetAnnouncementChannel(Some(destination)) if destination.guild_id == "a" && destination.channel_id == "123")
+        );
+        events.send(Event::State(serde_json::json!({"type":"result","ok":true,"action":"set_announcement_channel","destination":{"guild_id":"a","channel_id":"123"}}))).unwrap();
+        restarted.poll();
+        assert!(requests.try_recv().is_err());
+        click(&ctx, &mut restarted, "Server A");
+        click(&ctx, &mut restarted, "Server B");
+        assert!(
+            matches!(
+                requests.try_recv().unwrap(),
+                Command::SetAnnouncementChannel(None)
+            ),
+            "Server B's channel history must remain memory-only"
+        );
+        events.send(Event::State(serde_json::json!({"type":"result","ok":true,"action":"set_announcement_channel","destination":null}))).unwrap();
+        restarted.poll();
+        assert_eq!(
+            restarted.config.announcement_selection,
+            Some(AnnouncementSelection {
+                guild_id: "b".into(),
+                channel_id: None
+            })
+        );
+    }
+
+    #[test]
+    fn discord_restore_validates_channels_and_retains_the_guild_when_none_is_selected() {
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let config = Config {
+            announcement_selection: Some(AnnouncementSelection {
+                guild_id: "a".into(),
+                channel_id: Some("removed".into()),
+            }),
+            ..Config::default()
+        };
+        let mut client = Gameroom::with_channels(config, commands, receiver);
+        client.connected = true;
+        client.discord_enabled = true;
+        events.send(Event::State(serde_json::json!({"type":"result","ok":true,"action":"list_announcement_channels","guilds":[{"id":"a","name":"Server A","channels":[]}],"destination":null}))).unwrap();
+        client.poll();
+        assert_eq!(client.announcement_guild, "a");
+        assert!(client.announcement_destination.is_none());
+        assert_eq!(
+            client.config.announcement_selection,
+            Some(AnnouncementSelection {
+                guild_id: "a".into(),
+                channel_id: None
+            })
+        );
+        assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
+        assert!(requests.try_recv().is_err());
+        // A refresh/reconnect with None must preserve the selected Discord server.
+        events.send(Event::State(serde_json::json!({"type":"result","ok":true,"action":"list_announcement_channels","guilds":[{"id":"a","name":"Server A","channels":[]}],"destination":null}))).unwrap();
+        client.poll();
+        assert_eq!(client.announcement_guild, "a");
+        assert!(requests.try_recv().is_err());
+        // Losing access to the whole guild clears the unusable preference.
+        events.send(Event::State(serde_json::json!({"type":"result","ok":true,"action":"list_announcement_channels","guilds":[],"destination":null}))).unwrap();
+        client.poll();
+        assert!(client.announcement_guild.is_empty());
+        assert!(client.config.announcement_selection.is_none());
+        assert!(matches!(requests.try_recv().unwrap(), Command::Sync(_)));
+    }
+
+    #[test]
+    fn discord_identity_supports_older_servers_and_explicit_disable_takes_precedence() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let mut client = Gameroom::with_channels(Config::default(), commands, receiver);
+        client.adding_server = false;
+        events
+            .send(Event::Connection(ConnectionState::Connected))
+            .unwrap();
+        events
+            .send(Event::State(
+                serde_json::json!({"type":"connected","name_locked":true,"name":"discord_user"}),
+            ))
+            .unwrap();
+        client.poll();
+        assert!(client.discord_enabled);
+        assert_eq!(client.managed_name.as_deref(), Some("discord_user"));
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Command::ListAnnouncementChannels
+        ));
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        text_position(&output, "Announcement Channel");
+        events.send(Event::State(serde_json::json!({"type":"connected","name_locked":true,"name":"discord_user","discord_enabled":false}))).unwrap();
+        client.poll();
+        assert!(!client.discord_enabled);
+        assert!(requests.try_recv().is_err());
+        let output = stream_frame(&ctx, &mut client, vec![]);
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Announcement Channel")));
     }
 
     #[test]
