@@ -180,6 +180,7 @@ struct Gameroom {
     notice: String,
     smoke_frames: Option<u32>,
     adding_server: bool,
+    editing_server: Option<String>,
     pairing_server_url: String,
     pairing_certificate: String,
     announcement_guilds: Vec<gameroom::model::AnnouncementGuild>,
@@ -233,7 +234,7 @@ impl Gameroom {
             &config.settings.host
         };
         let adding_sunshine_host = !config.sunshine_hosts.contains(remote_host);
-        let adding_server = !config.enrolled_for_selected_server();
+        let adding_server = !config.enrolled_for_selected_server() && config.servers.is_empty();
         let pairing_server_url = String::new();
         let pairing_certificate = config.certificate.clone();
         let app_id = config
@@ -252,6 +253,7 @@ impl Gameroom {
             config,
             appearance: theme::Appearance::default(),
             adding_server,
+            editing_server: None,
             pairing_server_url,
             pairing_certificate,
             announcement_guilds: vec![],
@@ -453,6 +455,11 @@ impl Gameroom {
                 }
                 Event::Config(config) if self.enrolling => {
                     // Keep edits made while the worker was redeeming the token.
+                    if let Some(origin) = self.editing_server.take()
+                        && config.enrollment_origin.as_deref() != Some(origin.as_str())
+                    {
+                        self.config.remove_server(&origin);
+                    }
                     self.config.device_id = config.device_id;
                     self.config.device_token = config.device_token;
                     self.config.identity = config.identity;
@@ -500,6 +507,16 @@ impl Gameroom {
                         self.active_settings = None;
                         self.watch_url.clear();
                         self.link_code.clear();
+                    }
+                }
+                Event::PairingRequired { origin, message } => {
+                    if !self.enrolling
+                        && self.config.enrollment_origin.as_deref() == Some(origin.as_str())
+                    {
+                        if self.editing_server.as_deref() != Some(origin.as_str()) {
+                            self.edit_server();
+                        }
+                        self.notice = message;
                     }
                 }
                 Event::Status(status) => match status.as_str() {
@@ -826,7 +843,7 @@ impl Gameroom {
                     }
                 } else if ui
                     .add_enabled(
-                        self.connected && password_ready && source_ready,
+                        self.connected && !self.adding_server && password_ready && source_ready,
                         self.appearance.primary("Start stream"),
                     )
                     .clicked()
@@ -1730,14 +1747,71 @@ impl Gameroom {
         }
     }
 
+    fn disconnect_server(&mut self) {
+        self.send(Command::Disconnect);
+        self.connection_state = ConnectionState::Disconnected;
+        self.connected = false;
+        self.live = false;
+        self.busy = false;
+        self.active_settings = None;
+        self.capture_codec = None;
+        self.room_id = None;
+        self.viewers = None;
+        self.watch_url.clear();
+        self.managed_name = None;
+        self.announcement_guilds.clear();
+        self.announcement_destination = None;
+        self.announcement_guild.clear();
+        self.announcement_loading = false;
+    }
+
+    fn edit_server(&mut self) {
+        let Some(origin) = self.config.enrollment_origin.clone() else {
+            return;
+        };
+        self.disconnect_server();
+        self.config.remember_server();
+        self.adding_server = true;
+        self.editing_server = Some(origin.clone());
+        self.pairing_server_url = origin;
+        self.pairing_certificate = self.config.certificate.clone();
+        self.enrollment_token.clear();
+        self.notice.clear();
+    }
+
+    fn delete_server(&mut self) {
+        let Some(origin) = self.config.enrollment_origin.clone() else {
+            return;
+        };
+        self.disconnect_server();
+        self.config.remove_server(&origin);
+        self.editing_server = None;
+        self.adding_server = self.config.servers.is_empty();
+        self.pairing_server_url.clear();
+        self.pairing_certificate.clear();
+        self.enrollment_token.clear();
+        self.notice.clear();
+        self.sync();
+    }
+
     fn server_picker(&mut self, ui: &mut egui::Ui) {
         let mut selected = None;
         let mut add = false;
+        let mut edit = false;
+        let mut delete = false;
+        let can_manage = self.config.enrolled_for_selected_server()
+            && (!self.adding_server || self.editing_server.is_some());
         ui.horizontal(|ui| {
             ui.label("Server");
             ui.add_enabled_ui(!self.enrolling, |ui| {
                 let title = if self.adding_server {
-                    "Add server"
+                    if self.editing_server.is_some() {
+                        "Edit server"
+                    } else {
+                        "Add server"
+                    }
+                } else if !self.config.enrolled_for_selected_server() {
+                    "Select server"
                 } else {
                     self.config.server.as_str()
                 };
@@ -1748,7 +1822,8 @@ impl Gameroom {
                         for server in &self.config.servers {
                             if ui
                                 .selectable_label(
-                                    !self.adding_server && server.origin == self.config.server,
+                                    (!self.adding_server || self.editing_server.is_some())
+                                        && server.origin == self.config.server,
                                     &server.origin,
                                 )
                                 .clicked()
@@ -1760,14 +1835,18 @@ impl Gameroom {
                             ui.separator();
                         }
                         if ui
-                            .selectable_label(self.adding_server, "Add server")
+                            .selectable_label(self.adding_server && self.editing_server.is_none(), "Add server")
                             .clicked()
                         {
                             add = true;
                         }
+                        if can_manage {
+                            edit = ui.selectable_label(false, "Edit / re-pair").clicked();
+                            delete = ui.selectable_label(false, "Delete server").clicked();
+                        }
                     });
             });
-            if !self.adding_server {
+            if !self.adding_server && self.config.enrolled_for_selected_server() {
                 match self.connection_state {
                     ConnectionState::Connecting | ConnectionState::Reconnecting => {
                         ui.spinner();
@@ -1786,22 +1865,30 @@ impl Gameroom {
             }
         });
         if add {
-            self.send(Command::Disconnect);
+            self.disconnect_server();
             self.config.remember_server();
             self.adding_server = true;
+            self.editing_server = None;
             self.pairing_server_url.clear();
             self.pairing_certificate.clear();
             self.enrollment_token.clear();
             self.notice.clear();
         }
+        if edit {
+            self.edit_server();
+        }
+        if delete {
+            self.delete_server();
+        }
         if let Some(origin) = selected
             && (self.adding_server || origin != self.config.server || !self.connected)
         {
-            self.send(Command::Disconnect);
+            self.disconnect_server();
             if let Err(error) = self.config.select_server(&origin) {
                 self.notice = error.to_string();
             } else {
                 self.adding_server = false;
+                self.editing_server = None;
                 self.enrollment_token.clear();
                 self.notice.clear();
                 self.managed_name = None;
@@ -1867,7 +1954,11 @@ impl Gameroom {
             if ui
                 .add_enabled(
                     editable && has_token && !self.pairing_server_url.trim().is_empty(),
-                    self.appearance.primary("Pair"),
+                    self.appearance.primary(if self.editing_server.is_some() {
+                        "Pair again"
+                    } else {
+                        "Pair"
+                    }),
                 )
                 .clicked()
             {
@@ -1875,6 +1966,16 @@ impl Gameroom {
                 let mut config = self.config.clone();
                 config.remember_server();
                 config.server = self.pairing_server_url.trim().into();
+                if let Some(origin) = &self.editing_server
+                    && url::Url::parse(&config.server)
+                        .ok()
+                        .map(|url| url.origin().ascii_serialization())
+                        .as_deref()
+                        != Some(origin.as_str())
+                {
+                    config.remove_server(origin);
+                    config.server = self.pairing_server_url.trim().into();
+                }
                 config.certificate = self.pairing_certificate.clone();
                 config.identity = None;
                 config.device_token.clear();
@@ -1887,6 +1988,11 @@ impl Gameroom {
             }
             if self.enrolling {
                 ui.spinner();
+            }
+            if editable && !self.config.servers.is_empty() && ui.button("Cancel").clicked() {
+                self.adding_server = false;
+                self.editing_server = None;
+                self.enrollment_token.clear();
             }
             ui.label(RichText::new("Get a pairing token with /gameroom in Discord.").weak());
         });
@@ -2321,12 +2427,12 @@ mod tests {
         let mut client = Gameroom::with_channels(config, commands, receive_events);
         assert!(client.config.enrolled_for_selected_server());
         click(&ctx, &mut client, "https://localhost:18443");
-        click(&ctx, &mut client, "Add server");
+        click(&ctx, &mut client, "Edit / re-pair");
         assert!(matches!(
             receive_commands.try_recv().unwrap(),
             Command::Disconnect
         ));
-        client.pairing_server_url = "https://localhost:18443".into();
+        assert_eq!(client.pairing_server_url, "https://localhost:18443");
         let output = stream_frame(&ctx, &mut client, vec![]);
         let server = text_position(&output, "Server URL");
         let token = text_position(&output, "Token");
@@ -2339,7 +2445,7 @@ mod tests {
             &mut client,
             vec![egui::Event::Paste(" new-token ".into())],
         );
-        click(&ctx, &mut client, "Pair");
+        click(&ctx, &mut client, "Pair again");
         let Command::Enroll {
             mut config,
             enrollment_token,
@@ -2370,6 +2476,140 @@ mod tests {
         assert_eq!(config.device_id, "new-device");
         assert_eq!(config.device_token, "new-credential");
         assert_eq!(client.connection_state, ConnectionState::Connecting);
+        assert_eq!(client.config.servers.len(), 1);
+        assert_eq!(client.config.servers[0].device_token, "new-credential");
+    }
+
+    #[test]
+    fn deleting_server_entries_forgets_credentials_and_ignores_stale_pairing_errors() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let mut config = Config {
+            server: "https://first.test".into(),
+            enrollment_origin: Some("https://first.test".into()),
+            device_id: "first".into(),
+            device_token: "first-secret".into(),
+            ..Config::default()
+        };
+        config.remember_server();
+        config.server = "https://second.test".into();
+        config.enrollment_origin = Some(config.server.clone());
+        config.device_id = "second".into();
+        config.device_token = "second-secret".into();
+        config.select_server("https://first.test").unwrap();
+        let mut client = Gameroom::with_channels(config, commands, receiver);
+        click(&ctx, &mut client, "https://first.test");
+        click(&ctx, &mut client, "Delete server");
+        assert!(!client.config.has_credentials());
+        assert_eq!(client.config.servers.len(), 1);
+        assert!(matches!(requests.try_recv().unwrap(), Command::Disconnect));
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::Sync(config) if !config.has_credentials())
+        );
+        events
+            .send(Event::PairingRequired {
+                origin: "https://first.test".into(),
+                message: "Old failure".into(),
+            })
+            .unwrap();
+        client.poll();
+        assert!(!client.adding_server);
+        click(&ctx, &mut client, "Select server");
+        click(&ctx, &mut client, "https://second.test");
+        assert!(matches!(requests.try_recv().unwrap(), Command::Disconnect));
+        assert!(
+            matches!(requests.try_recv().unwrap(), Command::Connect(config) if config.device_id == "second")
+        );
+        click(&ctx, &mut client, "https://second.test");
+        click(&ctx, &mut client, "Delete server");
+        assert!(client.config.servers.is_empty());
+        assert!(client.adding_server);
+        assert!(!client.config.has_credentials());
+        assert!(client.pairing_server_url.is_empty());
+    }
+
+    #[test]
+    fn editing_server_url_replaces_the_old_entry_only_after_pairing_succeeds() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let config = Config {
+            server: "https://old.test".into(),
+            enrollment_origin: Some("https://old.test".into()),
+            device_id: "old".into(),
+            device_token: "old-secret".into(),
+            ..Config::default()
+        };
+        let mut client = Gameroom::with_channels(config, commands, receiver);
+        click(&ctx, &mut client, "https://old.test");
+        click(&ctx, &mut client, "Edit / re-pair");
+        assert!(matches!(requests.try_recv().unwrap(), Command::Disconnect));
+        client.pairing_server_url = "https://new.test".into();
+        client.enrollment_token = "new-token".into();
+        click(&ctx, &mut client, "Pair again");
+        let Command::Enroll { mut config, .. } = requests.try_recv().unwrap() else {
+            panic!("Expected enrollment")
+        };
+        assert!(config.servers.is_empty());
+        assert_eq!(client.config.servers[0].origin, "https://old.test");
+        events
+            .send(Event::Log("Registration: Invalid token".into()))
+            .unwrap();
+        client.poll();
+        assert_eq!(client.config.device_token, "old-secret");
+        assert_eq!(client.pairing_server_url, "https://new.test");
+        click(&ctx, &mut client, "Pair again");
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Command::Enroll { .. }
+        ));
+        config.device_id = "new".into();
+        config.device_token = "new-secret".into();
+        config.enrollment_origin = Some(config.server.clone());
+        events.send(Event::Config(config)).unwrap();
+        client.poll();
+        assert_eq!(client.config.servers.len(), 1);
+        assert_eq!(client.config.servers[0].origin, "https://new.test");
+        assert_eq!(client.config.device_token, "new-secret");
+    }
+
+    #[test]
+    fn rejected_pairing_opens_prefilled_editor_and_keeps_retry_input() {
+        let (commands, requests) = std::sync::mpsc::channel();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let config = Config {
+            server: "https://watch.test".into(),
+            enrollment_origin: Some("https://watch.test".into()),
+            device_id: "old".into(),
+            device_token: "old-secret".into(),
+            ..Config::default()
+        };
+        let mut client = Gameroom::with_channels(config, commands, receiver);
+        events
+            .send(Event::PairingRequired {
+                origin: "https://watch.test".into(),
+                message: "Pairing revoked. Run /gameroom and pair again.".into(),
+            })
+            .unwrap();
+        client.poll();
+        assert!(client.adding_server);
+        assert_eq!(client.pairing_server_url, "https://watch.test");
+        assert_eq!(client.editing_server.as_deref(), Some("https://watch.test"));
+        assert!(client.notice.contains("Pairing revoked"));
+        assert!(matches!(requests.try_recv().unwrap(), Command::Disconnect));
+        client.enrollment_token = "fresh-token".into();
+        events
+            .send(Event::PairingRequired {
+                origin: "https://watch.test".into(),
+                message: "Pairing revoked".into(),
+            })
+            .unwrap();
+        client.poll();
+        assert_eq!(client.enrollment_token, "fresh-token");
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]

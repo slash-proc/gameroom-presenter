@@ -37,6 +37,10 @@ Linux requires glibc 2.36 or newer, X11/XWayland, OpenGL, and
    reconnect automatically when selected or when Gameroom opens.
    For a self-signed server, set its trusted CA certificate path in
    **Settings → Relay → Advanced** before pairing.
+   Use **Edit / re-pair** in the Server menu to update an existing entry with
+   a fresh token. **Delete server** forgets its local credentials. If Connect
+   discovers an expired or revoked pairing, Gameroom opens the re-pair fields
+   automatically; an offline server does not require pairing again.
 2. In **Capture**, **This computer** and **Desktop** are selected by default.
    Click **This computer** to choose a display or an already-running window.
    Wayland and supported Windows versions open their system picker directly.

@@ -392,6 +392,17 @@ impl Config {
         self.device_name = profile.device_name;
         Ok(())
     }
+    pub fn remove_server(&mut self, origin: &str) {
+        self.servers.retain(|server| server.origin != origin);
+        if self.enrollment_origin.as_deref() == Some(origin) {
+            self.server.clear();
+            self.certificate.clear();
+            self.device_id.clear();
+            self.device_token.clear();
+            self.identity = None;
+            self.enrollment_origin = None;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -423,6 +434,24 @@ pub struct AnnouncementGuild {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deleting_active_server_does_not_restore_it_when_remembering_profiles() {
+        let mut config = super::Config {
+            server: "https://watch.test".into(),
+            enrollment_origin: Some("https://watch.test".into()),
+            device_id: "device".into(),
+            device_token: "secret".into(),
+            ..Default::default()
+        };
+        config.remember_server();
+        config.remove_server("https://watch.test");
+        config.remember_server();
+        assert!(config.servers.is_empty());
+        assert!(!config.has_credentials());
+        assert!(config.device_id.is_empty());
+        assert!(config.server.is_empty());
+        assert!(config.enrollment_origin.is_none());
+    }
     #[test]
     fn legacy_presets_become_video_only_and_leave_the_source_unchanged() {
         let preset: super::Preset = serde_json::from_value(serde_json::json!({"name":"Fast HEVC","settings":{"host":"first-pc","app_id":22,"width":1920,"height":1200,"fps":120,"bitrate":30000,"codec":"hevc"}})).unwrap();

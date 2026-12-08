@@ -65,6 +65,10 @@ pub enum Event {
     Paired(String),
     CaptureCodec(String),
     ActiveSettings(Settings),
+    PairingRequired {
+        origin: String,
+        message: String,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -219,6 +223,15 @@ fn connection_failed(events: &stdmpsc::Sender<Event>, message: String) {
     emit(events, Event::Log(format!("Server: {message}")));
     emit(events, Event::Connection(ConnectionState::Disconnected));
 }
+fn pairing_required(events: &stdmpsc::Sender<Event>, origin: String, error: &anyhow::Error) {
+    let message = if error.downcast_ref::<AuthFailure>().is_some() {
+        error.to_string()
+    } else {
+        "The server no longer accepts this pairing. Run /gameroom in Discord and pair again.".into()
+    };
+    connection_failed(events, message.clone());
+    emit(events, Event::PairingRequired { origin, message });
+}
 
 async fn connect(session: &ServerSession, path: &str) -> Result<Socket> {
     for attempt in 0..2 {
@@ -340,6 +353,7 @@ async fn run(
                         let next_session = match ServerSession::new(&next_config) {
                             Ok(session) => session,
                             Err(error) => {
+                                if credentials_rejected(&error) { pairing_required(&events, server_origin(&next_config.server).unwrap_or_else(|_| next_config.server.clone()), &error); continue; }
                                 emit(&events, Event::Log(format!("Server: {error:#}")));
                                 if session.is_none() {
                                     emit(&events, Event::Connection(ConnectionState::Disconnected));
@@ -361,7 +375,7 @@ async fn run(
                             }
                             Err(error) if credentials_rejected(&error) => {
                                 session = None;
-                                connection_failed(&events, format!("Pairing rejected. Run /gameroom in Discord to pair again. {error:#}"));
+                                pairing_required(&events, next_session.origin.clone(), &error);
                                 continue;
                             }
                             Err(_) => {
@@ -417,7 +431,7 @@ async fn run(
                             identity.key()?;
                             ensure!(!identity.expired(), "Server issued an expired certificate");
                             c.identity = Some(identity); c.device_token.clear();
-                            c.enrollment_origin = Some(origin);
+                            c.server = origin.clone(); c.enrollment_origin = Some(origin);
                             if value["name_locked"] == true
                                 && let Some(name) = value["name"].as_str().filter(|name| !name.trim().is_empty()) {
                                 c.device_name = name.into();
@@ -548,8 +562,9 @@ async fn run(
                     }
                     Some(Ok(Message::Close(frame))) => {
                         if let Some(frame) = frame && u16::from(frame.code) == 1008 && matches!(frame.reason.as_str(), "credential_expired" | "credential_revoked" | "pairing_required") {
+                            let origin = session.as_ref().map(|s| s.origin.clone()).unwrap_or_else(|| config.server.clone());
                             session = None;
-                            connection_failed(&events, AuthFailure(frame.reason.to_string()).to_string());
+                            pairing_required(&events, origin, &AuthFailure(frame.reason.to_string()).into());
                         }
                         socket = None; pending_actions.clear(); announcement_requests.clear(); stop(&mut stream).await;
                     }
@@ -563,6 +578,11 @@ async fn run(
             }
             Some(finished)=finished_rx.recv()=>{
                 if !stream.as_ref().is_some_and(|current|current.request==finished.request){continue}
+                if let Err(error) = &finished.result && credentials_rejected(error) {
+                    let origin = session.as_ref().map(|s| s.origin.clone()).unwrap_or_else(|| config.server.clone());
+                    session = None; stop(&mut stream).await; close_control(&mut socket).await;
+                    pending_actions.clear(); announcement_requests.clear(); pairing_required(&events, origin, error); continue;
+                }
                 if let Err(ref error)=finished.result {emit(&events,Event::Log(format!("Stream: {error:#}")));emit(&events,Event::Status("Stream error".into()));}
                 if let Some(ws)=socket.as_mut(){let _=send(ws,json!({"type":"result","request_id":finished.request,"ok":finished.result.is_ok(),"error":finished.result.err().map(|e|e.to_string())})).await;}
             }
@@ -576,8 +596,9 @@ async fn run(
                             emit(&events, Event::Connection(ConnectionState::Connected));
                         }
                         Err(error) if credentials_rejected(&error) => {
+                            let origin = active.origin.clone();
                             session = None;
-                            connection_failed(&events, format!("Pairing rejected. Run /gameroom in Discord to pair again. {error:#}"));
+                            pairing_required(&events, origin, &error);
                         }
                         Err(error) if retries_left == 0 => {
                             session = None;
@@ -628,6 +649,21 @@ async fn close_control(socket: &mut Option<Socket>) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn revoked_server_identity_requests_pairing_but_network_failures_do_not() {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(401)
+            .body(r#"{"error":"credential_revoked","message":"Pair this presenter again"}"#)
+            .unwrap();
+        let error = response_json(response.into()).await.unwrap_err();
+        assert!(credentials_rejected(&error));
+        let (events, receiver) = stdmpsc::channel();
+        pairing_required(&events, "https://watch.test".into(), &error);
+        assert!(receiver.try_iter().any(|event| matches!(event, Event::PairingRequired { origin, message } if origin == "https://watch.test" && message.contains("Pairing revoked"))));
+        assert!(!credentials_rejected(
+            &std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into()
+        ));
+    }
     #[test]
     fn control_hello_keeps_capture_settings_and_presets_local() {
         let config = Config {
