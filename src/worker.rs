@@ -194,8 +194,16 @@ fn emit(tx: &stdmpsc::Sender<Event>, event: Event) {
     let _ = tx.send(event);
 }
 fn hello(config: &Config, session: &ServerSession) -> Value {
-    json!({"type":"hello","protocol_version":2,"device_id":session.device_id,
-    "stream_password":config.stream_password})
+    let mut message = json!({
+        "type": "hello",
+        "protocol_version": 2,
+        "device_id": session.device_id,
+        "stream_password": config.stream_password,
+    });
+    if let Some(name) = crate::model::normalized_device_name(&config.device_name) {
+        message["name"] = Value::String(name);
+    }
+    message
 }
 async fn send(socket: &mut Socket, value: Value) -> Result<()> {
     tokio::time::timeout(
@@ -430,8 +438,16 @@ async fn run(
                         let result:Result<(Config,Value)>=async {
                             let origin = server_origin(&c.server)?;
                             let (private_key_pem, csr_pem) = crate::pairing::new_request()?;
-                            let response=c.http()?.post(format!("{origin}/api/devices"))
-                                .json(&json!({"enrollment_token":enrollment_token,"csr_pem":csr_pem,"validity":c.pairing_lifetime})).send().await?;
+                            let pc_name = crate::model::normalized_device_name(&c.device_name)
+                                .unwrap_or_else(crate::model::default_device_name);
+                            let body = json!({
+                                "enrollment_token": enrollment_token,
+                                "csr_pem": csr_pem,
+                                "validity": c.pairing_lifetime,
+                                "name": pc_name,
+                            });
+                            let response = c.http()?.post(format!("{origin}/api/devices"))
+                                .json(&body).send().await?;
                             let value = response_json(response).await?;
                             let mut c=c;c.device_id=value["device_id"].as_str().context("Missing device ID")?.into();
                             if c.enrollment_origin.as_deref() != Some(origin.as_str()) {c.announcement_selection=None;}
@@ -991,8 +1007,17 @@ async fn publish(
     );
     let capture = if let Some(mut prepared) = prepared {
         let start = format!(
-            "start {} {} {} {} {}\n",
-            settings.width, settings.height, settings.fps, settings.bitrate, settings.codec
+            "start {} {} {} {} {} {}\n",
+            settings.width,
+            settings.height,
+            settings.fps,
+            settings.bitrate,
+            settings.codec,
+            if settings.transmit_discord_audio {
+                "include-discord"
+            } else {
+                "exclude-discord"
+            }
         );
         prepared.stdin.write_all(start.as_bytes()).await?;
         prepared
@@ -1009,6 +1034,9 @@ async fn publish(
             ]);
             if let Some(window) = settings.window_target() {
                 command.args(["--window", window]);
+            }
+            if !settings.transmit_discord_audio {
+                command.arg("--exclude-discord-audio");
             }
         } else {
             let mut params = capture_command(bundled_capture)?;

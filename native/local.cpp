@@ -21,6 +21,9 @@ namespace local_capture {
 std::atomic<bool> stopped{false}, keyframe{true};
 std::string window_target;
 bool source_picker = false;
+bool exclude_discord_audio = false;
+std::string selected_source_type;
+std::string selected_source_title;
 }
 using namespace local_capture;
 namespace {
@@ -202,7 +205,12 @@ int main(int argc, char **argv) {
       std::string action, extra;
       if (!(input >> action) || action != "start") return 0;
       for (auto &value : values) if (!(input >> value)) throw std::runtime_error("Missing prepared capture settings");
-      if (input >> extra) throw std::runtime_error("Invalid prepared capture settings");
+      if (input >> extra) {
+        if (extra == "exclude-discord") exclude_discord_audio = true;
+        else if (extra == "include-discord") exclude_discord_audio = false;
+        else throw std::runtime_error("Invalid prepared capture settings");
+        if (input >> extra) throw std::runtime_error("Invalid prepared capture settings");
+      }
     } else {
       if (argc < 6) throw std::runtime_error("Usage: gameroom-local width height fps kbps h264|hevc|av1 [--window target]");
       for (int index = 0; index < 5; ++index) values[index] = argv[index + (probe_encoder ? 2 : 1)];
@@ -237,6 +245,7 @@ int main(int argc, char **argv) {
     for (int index = 6; index < argc; ++index) {
       if (strcmp(argv[index], "--test-pattern") == 0) test = true;
       else if (strcmp(argv[index], "--window") == 0 && index + 1 < argc) window_target = argv[++index];
+      else if (strcmp(argv[index], "--exclude-discord-audio") == 0) exclude_discord_audio = true;
       else throw std::runtime_error("Unknown capture option");
     }
     if (test && !window_target.empty()) throw std::runtime_error("Test pattern cannot select a window");
@@ -263,6 +272,10 @@ int main(int argc, char **argv) {
     printf("{\"protocol\":1,\"codec\":\"%s\",\"encoder\":\"%s\"}\n", encoder->codec().c_str(), encoder->name().c_str());
     fflush(stdout);
     epoch = clock::now();
+    if (display) {
+      selected_source_type = display->selected_type();
+      selected_source_title = display->selected_title();
+    }
     if (!test) std::thread(audio).detach();
     auto next = epoch;
     auto interval = std::chrono::nanoseconds(1000000000 / settings.fps);

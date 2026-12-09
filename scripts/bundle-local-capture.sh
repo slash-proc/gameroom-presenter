@@ -37,20 +37,22 @@ else
   # directory as the helper, with driver/compositor access left to the host.
   for library in /usr/lib/x86_64-linux-gnu/libpulse-simple.so.0 \
     /usr/lib/x86_64-linux-gnu/spa-0.2/support/libspa-support.so \
-    /usr/lib/x86_64-linux-gnu/spa-0.2/support/libspa-dbus.so; do
+    /usr/lib/x86_64-linux-gnu/spa-0.2/support/libspa-dbus.so \
+    /usr/lib/x86_64-linux-gnu/spa-0.2/audioconvert/libspa-audioconvert.so; do
     dependencies "$library"
   done
   cp -L /usr/lib/x86_64-linux-gnu/libpulse-simple.so.0 "$destination/"
-  mkdir -p "$destination/spa-0.2/support"
+  mkdir -p "$destination/spa-0.2/support" "$destination/spa-0.2/audioconvert"
   cp /usr/lib/x86_64-linux-gnu/spa-0.2/support/libspa-support.so "$destination/spa-0.2/support/"
   cp /usr/lib/x86_64-linux-gnu/spa-0.2/support/libspa-dbus.so "$destination/spa-0.2/support/"
+  cp /usr/lib/x86_64-linux-gnu/spa-0.2/audioconvert/libspa-audioconvert.so "$destination/spa-0.2/audioconvert/"
   cp /usr/share/doc/libpulse0/copyright "$destination/licenses/libpulse0.txt"
   cp /usr/share/doc/libspa-0.2-modules/copyright "$destination/licenses/libspa-0.2-modules.txt"
   # PipeWire loads these at context creation and node export, outside ldd's
   # dependency graph. Use modules from the same package as the bundled library
   # rather than loading a different version from the user's desktop.
   mkdir -p "$destination/pipewire-0.3" "$destination/pipewire"
-  for module in libpipewire-module-protocol-native.so libpipewire-module-client-node.so; do
+  for module in libpipewire-module-protocol-native.so libpipewire-module-client-node.so libpipewire-module-adapter.so; do
     library="/usr/lib/x86_64-linux-gnu/pipewire-0.3/$module"
     dependencies "$library"
     cp "$library" "$destination/pipewire-0.3/"

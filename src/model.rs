@@ -18,6 +18,7 @@ pub struct Settings {
     pub fps: u32,
     pub bitrate: u32,
     pub codec: String,
+    pub transmit_discord_audio: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -29,6 +30,7 @@ impl Default for Settings {
             fps: 60,
             bitrate: 60000,
             codec: "h264".into(),
+            transmit_discord_audio: false,
         }
     }
 }
@@ -111,6 +113,30 @@ impl VideoSettings {
     }
 }
 
+/// Returns the OS computer name, falling back to `"My PC"`.
+pub fn default_device_name() -> String {
+    #[cfg(windows)]
+    let raw = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(windows))]
+    let raw = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok());
+    raw.as_deref()
+        .and_then(normalized_device_name)
+        .unwrap_or_else(|| "My PC".into())
+}
+
+/// Trims and bounds a computer name to the server's 1–80 character limit.
+pub fn normalized_device_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(80).collect())
+}
+
 /// A 32-character URL-safe password with 192 bits of random entropy.
 pub fn generate_stream_password() -> anyhow::Result<String> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -179,10 +205,10 @@ impl Default for Config {
             pairing_lifetime: crate::pairing::PairingLifetime::default(),
             servers: vec![],
             enrollment_origin: None,
-            device_name: "My PC".into(),
+            device_name: default_device_name(),
             settings: Settings::default(),
             save_settings: false,
-            stream_password: String::new(),
+            stream_password: generate_stream_password().unwrap_or_default(),
             allow_discord: true,
             presets: vec![],
             selected_video_preset: None,
@@ -248,6 +274,12 @@ impl Config {
         }
         config.remember_server();
         config.discover_sunshine_hosts();
+        if config.stream_password.is_empty() {
+            config.stream_password = generate_stream_password().unwrap_or_default();
+        }
+        if config.device_name.trim().is_empty() || config.device_name == "My PC" {
+            config.device_name = default_device_name();
+        }
         // Import source addresses from old full-capture presets before their
         // retired source fields are discarded by the video-only schema.
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {

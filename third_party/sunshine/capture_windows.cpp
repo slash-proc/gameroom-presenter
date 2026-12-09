@@ -16,6 +16,7 @@
 #include <ks.h>
 #include <ksmedia.h>
 #include <shobjidl.h>
+#include <tlhelp32.h>
 #include "windows_wgc.h"
 
 namespace local_capture {
@@ -318,6 +319,10 @@ public:
     activate(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", wgc::pool_statics_id, reinterpret_cast<void **>(statics.put()));
     check(statics->CreateFreeThreaded(runtime_device.value, 87 /* B8G8R8A8UIntNormalized */, 2, size, pool.put()), "Create window capture pool");
     check(pool->CreateSession(item.value, session.put()), "Create application capture session");
+    Com<wgc::Session3> session3;
+    if (SUCCEEDED(session->QueryInterface(wgc::session3_id, reinterpret_cast<void **>(session3.put())))) {
+      session3->PutIsBorderRequired(0);
+    }
     check(session->StartCapture(), "Start application capture");
   }
   bool snapshot(Image &image) override {
@@ -375,22 +380,6 @@ std::unique_ptr<Display> open_display() {
 }
 WindowList list_windows() {
   WindowList result;
-  HRESULT apartment = RoInitialize(RO_INIT_SINGLETHREADED);
-  if (SUCCEEDED(apartment)) {
-    try {
-      Com<wgc::SessionStatics> support;
-      activate(L"Windows.Graphics.Capture.GraphicsCaptureSession", wgc::session_statics_id, reinterpret_cast<void **>(support.put()));
-      BYTE supported = 0;
-      check(support->IsSupported(&supported), "Check capture support");
-      if (supported) {
-        Com<wgc::Picker> picker;
-        activate(L"Windows.Graphics.Capture.GraphicsCapturePicker", wgc::picker_id, reinterpret_cast<void **>(picker.put()), true);
-        result.picker = true;
-      }
-    } catch (const std::exception &) { /* Older Windows builds use the window list. */ }
-    RoUninitialize();
-    if (result.picker) return result;
-  }
   EnumWindows([](HWND window, LPARAM data) -> BOOL {
     if (!IsWindowVisible(window) || GetWindow(window, GW_OWNER) || (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
     int length = GetWindowTextLengthW(window);
@@ -406,16 +395,179 @@ WindowList list_windows() {
   return result;
 }
 
+DWORD find_discord_root_pid() {
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return 0;
+  struct Entry { DWORD pid, parent; };
+  std::vector<Entry> matches;
+  PROCESSENTRY32W pe{};
+  pe.dwSize = sizeof(pe);
+  if (Process32FirstW(snapshot, &pe)) {
+    do {
+      if (_wcsicmp(pe.szExeFile, L"Discord.exe") == 0 ||
+          _wcsicmp(pe.szExeFile, L"DiscordPTB.exe") == 0 ||
+          _wcsicmp(pe.szExeFile, L"DiscordCanary.exe") == 0) {
+        matches.push_back({pe.th32ProcessID, pe.th32ParentProcessID});
+      }
+    } while (Process32NextW(snapshot, &pe));
+  }
+  CloseHandle(snapshot);
+  if (matches.empty()) return 0;
+  auto has_pid = [&](DWORD pid) {
+    for (const auto &m : matches) if (m.pid == pid) return true;
+    return false;
+  };
+  auto has_child = [&](DWORD pid) {
+    for (const auto &m : matches) if (m.parent == pid && m.pid != pid) return true;
+    return false;
+  };
+  DWORD fallback = 0;
+  for (const auto &m : matches) {
+    if (!has_pid(m.parent)) {
+      if (has_child(m.pid)) return m.pid;
+      if (!fallback) fallback = m.pid;
+    }
+  }
+  return fallback ? fallback : matches.front().pid;
+}
+
+struct ProcessLoopbackParams {
+  DWORD target_process_id;
+  DWORD process_loopback_mode;
+};
+struct AudioClientActivationParams {
+  DWORD activation_type;
+  union {
+    ProcessLoopbackParams process_loopback_params;
+  };
+};
+
+inline constexpr GUID completion_handler_id{0x41d949ab,0x9862,0x444a,{0x80,0xf6,0xc2,0x61,0x33,0x4d,0xa5,0xeb}};
+
+class LoopbackCompletionHandler final : public IActivateAudioInterfaceCompletionHandler {
+  std::atomic<ULONG> references{1};
+  HANDLE event;
+public:
+  HRESULT activate_hr = E_FAIL;
+  Com<IAudioClient> client;
+  explicit LoopbackCompletionHandler(HANDLE h) : event(h) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **result) override {
+    if (!result) return E_POINTER;
+    *result = nullptr;
+    if (iid != IID_IUnknown && iid != completion_handler_id && iid != wgc::agile_id)
+      return E_NOINTERFACE;
+    *result = this;
+    AddRef();
+    return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = --references;
+    if (!count) delete this;
+    return count;
+  }
+  HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation *op) override {
+    if (op) {
+      IUnknown *iface = nullptr;
+      HRESULT hr = op->GetActivateResult(&activate_hr, &iface);
+      if (SUCCEEDED(hr) && SUCCEEDED(activate_hr) && iface) {
+        iface->QueryInterface(__uuidof(IAudioClient), reinterpret_cast<void **>(client.put()));
+      }
+      if (iface) iface->Release();
+    }
+    SetEvent(event);
+    return S_OK;
+  }
+};
+
+DWORD parse_window_pid() {
+  if (window_target.empty()) return 0;
+  unsigned long long handle = 0;
+  unsigned long process = 0;
+  char extra = 0;
+  if (sscanf(window_target.c_str(), "windows/%llx/%lu%c", &handle, &process, &extra) == 2 && handle && process)
+    return DWORD(process);
+  return 0;
+}
+
+bool open_process_loopback_client(DWORD target_pid, DWORD mode, Com<IAudioClient> &out_client) {
+  HMODULE mmdevapi = GetModuleHandleW(L"mmdevapi.dll");
+  if (!mmdevapi) mmdevapi = LoadLibraryW(L"mmdevapi.dll");
+  if (!mmdevapi) return false;
+  using ActivateFn = HRESULT (WINAPI *)(const WCHAR *, REFIID, PROPVARIANT *,
+    IActivateAudioInterfaceCompletionHandler *, IActivateAudioInterfaceAsyncOperation **);
+  auto activate_fn = reinterpret_cast<ActivateFn>(
+    reinterpret_cast<void *>(GetProcAddress(mmdevapi, "ActivateAudioInterfaceAsync")));
+  if (!activate_fn) return false;
+
+  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (!event) return false;
+  struct EventOwner { HANDLE h; ~EventOwner() { CloseHandle(h); } } owned_event{event};
+
+  AudioClientActivationParams activation{};
+  activation.activation_type = 1; // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
+  activation.process_loopback_params.target_process_id = target_pid;
+  activation.process_loopback_params.process_loopback_mode = mode;
+
+  PROPVARIANT params{};
+  params.vt = VT_BLOB;
+  params.blob.cbSize = sizeof(activation);
+  params.blob.pBlobData = reinterpret_cast<BYTE *>(&activation);
+
+  Com<LoopbackCompletionHandler> handler;
+  handler.value = new LoopbackCompletionHandler(event);
+  Com<IActivateAudioInterfaceAsyncOperation> op;
+  HRESULT hr = activate_fn(L"VAD\\Process_Loopback", __uuidof(IAudioClient), &params, handler.value, op.put());
+  if (FAILED(hr)) {
+    fprintf(stderr, "Local capture audio: ActivateAudioInterfaceAsync failed (0x%08lx)\n", static_cast<unsigned long>(hr));
+    return false;
+  }
+  if (WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) {
+    fprintf(stderr, "Local capture audio: ActivateAudioInterfaceAsync timed out\n");
+    return false;
+  }
+  if (FAILED(handler->activate_hr) || !handler->client.value) {
+    fprintf(stderr, "Local capture audio: process loopback activation failed (0x%08lx)\n", static_cast<unsigned long>(handler->activate_hr));
+    return false;
+  }
+  return SUCCEEDED(handler->client->QueryInterface(__uuidof(IAudioClient), reinterpret_cast<void **>(out_client.put())));
+}
+
+bool initialize_process_loopback(IAudioClient *client, const WAVEFORMATEX *format) {
+  HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    0, 0, format, nullptr);
+  if (SUCCEEDED(hr)) return true;
+  hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    0, 0, format, nullptr);
+  if (SUCCEEDED(hr)) return true;
+  fprintf(stderr, "Local capture audio: process loopback Initialize failed (0x%08lx)\n", static_cast<unsigned long>(hr));
+  return false;
+}
+
+void drain_capture(IAudioCaptureClient *capture, std::vector<float> &out) {
+  for (;;) {
+    UINT32 count = 0;
+    check(capture->GetNextPacketSize(&count), "Read audio packet size");
+    if (!count) break;
+    BYTE *data = nullptr;
+    DWORD flags = 0;
+    check(capture->GetBuffer(&data, &count, &flags, nullptr, nullptr), "Read system audio");
+    if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
+      out.insert(out.end(), size_t(count) * 2, 0.0f);
+    } else {
+      const auto *samples = reinterpret_cast<const float *>(data);
+      out.insert(out.end(), samples, samples + size_t(count) * 2);
+    }
+    check(capture->ReleaseBuffer(count), "Release audio packet");
+    if (out.size() > 48000) out.erase(out.begin(), out.end() - 48000);
+  }
+}
+
 void capture_audio(const AudioSink &sink) {
   check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "Initialize system audio");
   struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
-  Com<IMMDeviceEnumerator> enumerator;
-  check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
-    reinterpret_cast<void **>(enumerator.put())), "Enumerate audio outputs");
-  Com<IMMDevice> device;
-  check(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.put()), "Open default audio output");
-  Com<IAudioClient> client;
-  check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(client.put())), "Open loopback audio client");
   WAVEFORMATEXTENSIBLE format{};
   format.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
   format.Format.nChannels = 2; format.Format.nSamplesPerSec = 48000;
@@ -424,25 +576,100 @@ void capture_audio(const AudioSink &sink) {
   format.Samples.wValidBitsPerSample = 32;
   format.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
   format.SubFormat = GUID{0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
-  check(client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-    1000000, 0, &format.Format, nullptr), "Initialize 48 kHz stereo loopback");
-  Com<IAudioCaptureClient> capture;
-  check(client->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void **>(capture.put())), "Open audio capture stream");
-  check(client->Start(), "Start system audio capture");
+  const DWORD stream_flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+  const DWORD window_pid = parse_window_pid();
+  bool warned_fallback = false;
   while (!stopped) {
-    UINT32 count = 0;
-    check(capture->GetNextPacketSize(&count), "Read audio packet size");
-    if (!count) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
-    BYTE *data;
-    DWORD flags;
-    check(capture->GetBuffer(&data, &count, &flags, nullptr, nullptr), "Read system audio");
-    if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-      std::vector<float> silence(size_t(count) * 2, 0);
-      sink(silence.data(), silence.size());
-    } else sink(reinterpret_cast<float *>(data), size_t(count) * 2);
-    check(capture->ReleaseBuffer(count), "Release audio packet");
+    const bool track_discord = window_pid != 0 ? !exclude_discord_audio : exclude_discord_audio;
+    DWORD discord_pid = track_discord ? find_discord_root_pid() : 0;
+    Com<IAudioClient> client;
+    Com<IAudioClient> discord_client;
+    bool using_process_loopback = false;
+    if (window_pid != 0) {
+      if (open_process_loopback_client(window_pid, 0 /* INCLUDE */, client) &&
+          initialize_process_loopback(client.value, &format.Format)) {
+        using_process_loopback = true;
+        fprintf(stderr, "Local capture audio: capturing window process (PID %lu)\n", static_cast<unsigned long>(window_pid));
+        if (!exclude_discord_audio && discord_pid != 0 && discord_pid != window_pid) {
+          if (open_process_loopback_client(discord_pid, 0 /* INCLUDE */, discord_client) &&
+              initialize_process_loopback(discord_client.value, &format.Format)) {
+            fprintf(stderr, "Local capture audio: mixing Discord (PID %lu)\n", static_cast<unsigned long>(discord_pid));
+          } else {
+            discord_client.reset();
+          }
+        }
+      } else {
+        client.reset();
+        if (!warned_fallback) {
+          warned_fallback = true;
+          fprintf(stderr, "Local capture audio: process loopback unavailable; capturing full system output.\n");
+        }
+      }
+    } else if (exclude_discord_audio && discord_pid != 0) {
+      if (open_process_loopback_client(discord_pid, 1 /* EXCLUDE */, client) &&
+          initialize_process_loopback(client.value, &format.Format)) {
+        using_process_loopback = true;
+        fprintf(stderr, "Local capture audio: excluding Discord (PID %lu)\n", static_cast<unsigned long>(discord_pid));
+      } else {
+        client.reset();
+        if (!warned_fallback) {
+          warned_fallback = true;
+          fprintf(stderr, "Local capture audio: process loopback unavailable; capturing full system output.\n");
+        }
+      }
+    }
+    if (!using_process_loopback) {
+      Com<IMMDeviceEnumerator> enumerator;
+      check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+        reinterpret_cast<void **>(enumerator.put())), "Enumerate audio outputs");
+      Com<IMMDevice> device;
+      check(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.put()), "Open default audio output");
+      check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(client.put())), "Open loopback audio client");
+      check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags, 1000000, 0, &format.Format, nullptr), "Initialize 48 kHz stereo loopback");
+    }
+    Com<IAudioCaptureClient> capture;
+    check(client->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void **>(capture.put())), "Open audio capture stream");
+    check(client->Start(), "Start system audio capture");
+    Com<IAudioCaptureClient> discord_capture;
+    if (discord_client.value) {
+      if (SUCCEEDED(discord_client->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void **>(discord_capture.put()))) &&
+          SUCCEEDED(discord_client->Start())) {
+        // secondary capture started
+      } else {
+        discord_capture.reset();
+        discord_client.reset();
+      }
+    }
+    std::vector<float> primary_pending;
+    std::vector<float> discord_pending;
+    auto last_pid_check = clock::now();
+    while (!stopped) {
+      if (track_discord && clock::now() - last_pid_check >= std::chrono::seconds(1)) {
+        last_pid_check = clock::now();
+        if (find_discord_root_pid() != discord_pid) break;
+      }
+      drain_capture(capture.value, primary_pending);
+      if (discord_capture.value) drain_capture(discord_capture.value, discord_pending);
+      if (!primary_pending.empty()) {
+        if (!discord_pending.empty()) {
+          size_t mix_count = std::min(primary_pending.size(), discord_pending.size());
+          for (size_t i = 0; i < mix_count; ++i) {
+            primary_pending[i] = std::clamp(primary_pending[i] + discord_pending[i], -1.0f, 1.0f);
+          }
+          discord_pending.erase(discord_pending.begin(), discord_pending.begin() + mix_count);
+        }
+        sink(primary_pending.data(), primary_pending.size());
+        primary_pending.clear();
+      } else if (discord_pending.size() >= 960) {
+        sink(discord_pending.data(), discord_pending.size());
+        discord_pending.clear();
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+    if (discord_client.value) discord_client->Stop();
+    client->Stop();
   }
-  client->Stop();
 }
 } // namespace local_capture

@@ -136,6 +136,7 @@ fn main() -> Result<()> {
         bitrate: 60000,
         codec: "av1".into(),
         app_id: None,
+        ..Settings::default()
     };
     config.save_settings = true;
     prepare_pairing(&config.settings.host)?;

@@ -372,3 +372,19 @@ synthetic frames, requests two keyframes, and reports the actual codec/encoder,
 dimensions, frame rate, bitrate, and elapsed encoding time. The final elementary
 video output path is optional. The isolated desktop integration check asserts
 that unavailable HEVC/AV1 fail without substituting H.264.
+
+## Planned: Dynamic NVENC SDK Support
+
+`third_party/sunshine/encoder.cpp` currently uses FFmpeg's `*_nvenc` encoders
+compiled against a single `nv-codec-headers` version (`n12.1.14.0` in
+`scripts/build-capture-deps.sh`). Because FFmpeg bakes `NVENCAPI_VERSION` and
+`NV_ENC_*_VER` struct version macros at compile time, older NVIDIA drivers
+(e.g., drivers exposing NVENC API 8.x) fail with an NVENC version mismatch, and
+HEVC has no software fallback when `hevc_mf` is also unavailable.
+
+**Planned improvement:** Port Sunshine's dynamic NVENC factory approach
+(`build/local-capture-research/src/nvenc/nvenc_dynamic_factory_versions.h` and
+`nvenc_dynamic_factory*.cpp`), which compiles separate NVENC D3D11/CUDA backends
+for multiple SDK versions (e.g., `11.0`, `12.0`, `13.0`, plus older SDKs if
+needed for legacy drivers) and selects the highest version supported by the
+installed driver at runtime via `NvEncodeAPIGetMaxSupportedVersion`.

@@ -1031,7 +1031,13 @@ impl Gameroom {
             ] {
                 ui.vertical(|ui| {
                     label(ui, title);
-                    ui.label(value);
+                    if title == "Source" {
+                        ui.set_max_width((ui.available_width() * 0.45).clamp(140.0, 260.0));
+                        ui.add(egui::Label::new(&value).truncate())
+                            .on_hover_text(&value);
+                    } else {
+                        ui.label(value);
+                    }
                 });
                 ui.add_space(12.0);
             }
@@ -1440,7 +1446,25 @@ impl Gameroom {
                 }
             });
         }
-        ui.label(RichText::new("Audio: system output").weak());
+        if ui
+            .checkbox(
+                &mut self.config.settings.transmit_discord_audio,
+                "Transmit Discord Audio",
+            )
+            .changed()
+        {
+            self.sync();
+        }
+        let audio_summary = match (
+            self.config.settings.window_target().is_some(),
+            self.config.settings.transmit_discord_audio,
+        ) {
+            (true, true) => "Audio: selected window + Discord",
+            (true, false) => "Audio: selected window",
+            (false, true) => "Audio: system output",
+            (false, false) => "Audio: system output (excluding Discord)",
+        };
+        ui.label(RichText::new(audio_summary).weak());
     }
 
     fn remote_application_picker(&mut self, ui: &mut egui::Ui) {
@@ -2080,6 +2104,13 @@ impl Gameroom {
                         .desired_width(f32::INFINITY),
                 );
             });
+            label(ui, "Computer name");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.config.device_name)
+                    .char_limit(80)
+                    .hint_text("My PC")
+                    .desired_width(240.0),
+            );
             label(ui, "Pairing lifetime");
             ui.horizontal(|ui| {
                 ui.add(
@@ -2103,9 +2134,13 @@ impl Gameroom {
         ui.horizontal_wrapped(|ui| {
             let enrollment_token = self.enrollment_token.trim();
             let has_token = !enrollment_token.is_empty();
+            let has_name = !self.config.device_name.trim().is_empty();
             if ui
                 .add_enabled(
-                    editable && has_token && !self.pairing_server_url.trim().is_empty(),
+                    editable
+                        && has_token
+                        && has_name
+                        && !self.pairing_server_url.trim().is_empty(),
                     self.appearance.primary(if self.editing_server.is_some() {
                         "Pair again"
                     } else {
@@ -2671,7 +2706,8 @@ mod tests {
         let (commands, receive_commands) = std::sync::mpsc::channel();
         let (_events, receive_events) = std::sync::mpsc::channel();
         let mut client = Gameroom::with_channels(Config::default(), commands, receive_events);
-        click(&ctx, &mut client, "Set password");
+        assert_eq!(client.config.stream_password.len(), 32);
+        click(&ctx, &mut client, "Change");
         click(&ctx, &mut client, "Generate");
         assert_eq!(client.config.stream_password.len(), 32);
         assert_eq!(
@@ -3346,7 +3382,7 @@ mod tests {
             );
         };
         assert_stable(&stream_frame(&ctx, &mut client, vec![]));
-        for control in ["Set password", "Cancel", "Capture", "Remote Sunshine"] {
+        for control in ["Change", "Cancel", "Capture", "Remote Sunshine"] {
             assert_stable(&click(&ctx, &mut client, control));
             for _ in 0..15 {
                 assert_stable(&stream_frame(&ctx, &mut client, vec![]));
