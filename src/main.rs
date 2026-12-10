@@ -35,6 +35,13 @@ fn main() -> eframe::Result {
     {
         gameroom::capture::run();
     }
+    #[cfg(embedded_local_capture)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--local-capture")
+    {
+        gameroom::local_capture::run_embedded();
+    }
     if std::env::args().any(|arg| arg == "--version") {
         println!("Gameroom {VERSION}");
         return Ok(());
@@ -42,7 +49,7 @@ fn main() -> eframe::Result {
     if std::env::args().any(|arg| arg == "--smoke-test") {
         #[cfg(bundled_capture)]
         gameroom::capture::smoke_test().expect("Run bundled capture from the presenter executable");
-        #[cfg(bundled_local_capture)]
+        #[cfg(any(bundled_local_capture, embedded_local_capture))]
         gameroom::local_capture::smoke_test().expect("Run bundled local capture helper");
         let config = Config::load().expect("Read smoke-test profile");
         config

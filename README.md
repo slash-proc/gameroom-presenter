@@ -21,6 +21,11 @@ On Windows, run the downloaded executable. On Linux, grant execute permission
 with `chmod +x Gameroom-vX.Y.Z-Linux-x64`, then run it. From the archives,
 launch `Gameroom.exe` on Windows or `./gameroom` on Linux.
 
+If Windows reports "An Application Control policy has blocked this file" (os
+error 4551), the build is unsigned or Smart App Control does not yet trust it.
+Use a signed release, or turn off Smart App Control in Windows Security under
+App & browser control.
+
 On Linux, launching Gameroom registers its icon and application-menu entry for
 your user, including for Alt+Tab and the dock. Moving the executable updates
 the entry on its next launch. The archive also includes

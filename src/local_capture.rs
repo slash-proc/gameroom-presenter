@@ -1,5 +1,37 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::path::PathBuf;
+
+#[cfg(embedded_local_capture)]
+unsafe extern "C" {
+    fn gameroom_local_capture_main(
+        argc: std::ffi::c_int,
+        argv: *mut *mut std::ffi::c_char,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(embedded_local_capture)]
+pub fn run_embedded() -> ! {
+    use std::ffi::CString;
+    let mut args = std::env::args_os();
+    let program = args
+        .next()
+        .unwrap_or_else(|| std::ffi::OsString::from("gameroom"));
+    let _flag = args.next(); // "--local-capture"
+    let mut cstrings = Vec::new();
+    for arg in std::iter::once(program).chain(args) {
+        cstrings.push(
+            CString::new(arg.to_string_lossy().as_bytes())
+                .unwrap_or_else(|_| CString::new("").unwrap()),
+        );
+    }
+    let mut ptrs: Vec<*mut std::ffi::c_char> =
+        cstrings.iter().map(|s| s.as_ptr() as *mut _).collect();
+    ptrs.push(std::ptr::null_mut());
+    let code = unsafe {
+        gameroom_local_capture_main(cstrings.len() as std::ffi::c_int, ptrs.as_mut_ptr())
+    };
+    std::process::exit(code);
+}
 
 #[cfg(target_os = "linux")]
 fn host_graphics_libraries() -> Option<Vec<PathBuf>> {
@@ -128,11 +160,19 @@ fn runtime() -> Result<PathBuf> {
 pub fn command() -> Result<tokio::process::Command> {
     let path;
     let runtime;
+    let embedded;
     if let Some(override_path) = std::env::var_os("GAMESTREAM_LOCAL_CLIENT") {
         path = PathBuf::from(override_path);
         runtime = None;
+        embedded = false;
     } else {
-        #[cfg(bundled_local_capture)]
+        #[cfg(embedded_local_capture)]
+        {
+            path = std::env::current_exe()?;
+            runtime = None::<PathBuf>;
+            embedded = true;
+        }
+        #[cfg(all(bundled_local_capture, not(embedded_local_capture)))]
         {
             let root = self::runtime()?;
             path = root.join(if cfg!(windows) {
@@ -141,8 +181,9 @@ pub fn command() -> Result<tokio::process::Command> {
                 "gameroom-local"
             });
             runtime = Some(root);
+            embedded = false;
         }
-        #[cfg(not(bundled_local_capture))]
+        #[cfg(all(not(bundled_local_capture), not(embedded_local_capture)))]
         {
             path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(if cfg!(windows) {
                 "build/native-windows/gameroom-local.exe"
@@ -150,6 +191,7 @@ pub fn command() -> Result<tokio::process::Command> {
                 "build/native-linux/gameroom-local"
             });
             runtime = None::<PathBuf>;
+            embedded = false;
         }
     }
     ensure!(
@@ -158,6 +200,9 @@ pub fn command() -> Result<tokio::process::Command> {
         path.display()
     );
     let mut command = tokio::process::Command::new(path);
+    if embedded {
+        command.arg("--local-capture");
+    }
     #[cfg(windows)]
     command.creation_flags(0x08000000);
     if let Some(root) = runtime {

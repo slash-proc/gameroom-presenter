@@ -139,7 +139,12 @@ std::string json_string(const std::string &value) {
 }
 } // namespace
 
+#ifdef GAMEROOM_EMBEDDED_MAIN
+extern "C" int gameroom_local_capture_main(int argc, char **argv);
+int gameroom_local_capture_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
 #ifdef _WIN32
   _setmode(_fileno(stdout), _O_BINARY);
 #else
