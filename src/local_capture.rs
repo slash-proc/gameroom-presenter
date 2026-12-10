@@ -1,4 +1,6 @@
 use anyhow::{Result, ensure};
+#[cfg(bundled_local_capture)]
+use anyhow::Context;
 use std::path::PathBuf;
 
 #[cfg(embedded_local_capture)]
